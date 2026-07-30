@@ -1,6 +1,6 @@
 @echo off
 :: 作者：晦冥
-:: 切换到当前批处理文件所在的目录
+:: 从仓库根目录启动桌面 GUI
 cd /d "%~dp0"
-start "" pythonw.exe bake_launcher_gui.py
+start "" pythonw.exe "%~dp0src\bake_launcher_gui.py"
 exit

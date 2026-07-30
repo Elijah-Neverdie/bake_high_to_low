@@ -30,25 +30,36 @@ def extract_version_from_name(name: str) -> str:
     match = re.search(r'(\d+\.\d+(?:\.\d+)?)', name)
     return match.group(1) if match else name
 
-def get_app_dir() -> Path:
-    """可写配置目录：exe 旁；开发时为脚本目录。"""
+def get_project_root() -> Path:
+    """仓库根目录（含 config/、src/、addon/）。"""
     if getattr(sys, "frozen", False):
         return Path(sys.executable).parent
-    return Path(__file__).resolve().parent
+    return Path(__file__).resolve().parent.parent
 
-def get_resource_dir() -> Path:
-    """打包资源目录：PyInstaller onefile 解压到 sys._MEIPASS。"""
+def get_src_dir() -> Path:
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return Path(sys._MEIPASS)
-    return get_app_dir()
+    return Path(__file__).resolve().parent
 
 def get_bake_logic_path() -> Path:
-    p = get_resource_dir() / "bake_logic.py"
+    p = get_src_dir() / "bake_logic.py"
     if p.exists():
         return p
-    return get_app_dir() / "bake_logic.py"
+    return get_project_root() / "src" / "bake_logic.py"
 
-CONFIG_FILE = get_app_dir() / "config.ini"
+def get_config_path() -> Path:
+    """可写配置：优先仓库 config/config.ini；exe 旁则用同目录 config.ini。"""
+    if getattr(sys, "frozen", False):
+        beside = Path(sys.executable).parent / "config.ini"
+        nested = Path(sys.executable).parent / "config" / "config.ini"
+        if beside.exists():
+            return beside
+        if nested.exists():
+            return nested
+        return beside
+    return get_project_root() / "config" / "config.ini"
+
+CONFIG_FILE = get_config_path()
 
 def ensure_default_config():
     config = configparser.ConfigParser()

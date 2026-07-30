@@ -698,12 +698,19 @@ def run_bake(
 
 def _cli_main():
     script_dir = Path(__file__).resolve().parent
-    config_path = script_dir / "config.ini"
+    candidates = [
+        script_dir.parent / "config" / "config.ini",
+        script_dir / "config.ini",
+        Path.cwd() / "config" / "config.ini",
+        Path.cwd() / "config.ini",
+    ]
+    config_path = next((p for p in candidates if p.exists()), candidates[0])
     config = configparser.ConfigParser()
     if config_path.exists():
         config.read(config_path, encoding="utf-8")
     else:
         config = default_config()
+        log(f"⚠️ 未找到 config.ini，使用内置默认配置（期望路径: {candidates[0]}）")
 
     if "bake_global" not in config:
         log("💥 错误: config.ini 缺少 [bake_global] 段")

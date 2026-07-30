@@ -1,0 +1,4 @@
+# 桌面 GUI 使用 Python 标准库（tkinter），一般无需额外安装。
+# Blender 插件在 Blender 内运行，不依赖本文件。
+#
+# 若系统缺少 tkinter，请重装 Python 并勾选 Tcl/Tk。
