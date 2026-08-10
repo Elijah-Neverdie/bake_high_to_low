@@ -85,20 +85,95 @@ def setup_render_engine(config):
         scene.cycles.device = 'GPU'
     except Exception:
         scene.cycles.device = 'CPU'
-    
+
     global_sec = config['bake_global']
     use_adaptive = global_sec.getboolean('use_adaptive_sampling', fallback=True)
     adaptive_thresh = float(global_sec.get('adaptive_threshold', 0.01))
-    cage_extrusion = float(global_sec.get('cage_extrusion', 0.1))
-    margin = 16
-    
+    cage_extrusion = float(global_sec.get('cage_extrusion', 0.005))
+    # Remesh/SmartUV 后 ADJACENT_FACES margin 可能空指针崩溃，默认 EXTEND + 8
+    margin = int(global_sec.get('margin', 8))
+
     scene.cycles.use_adaptive_sampling = use_adaptive
     scene.cycles.adaptive_threshold = adaptive_thresh
     scene.render.bake.margin = margin
+    try:
+        scene.render.bake.margin_type = 'EXTEND'
+    except Exception:
+        pass
+
+    cm_backup = {
+        'view_transform': scene.view_settings.view_transform,
+        'look': scene.view_settings.look,
+    }
     scene.view_settings.view_transform = 'Raw'
     scene.view_settings.look = 'None'
-    
-    return cage_extrusion
+
+    return cage_extrusion, cm_backup, margin
+
+
+def safe_object_bake(bake_type, *, cage_extrusion, margin, normal_space=None):
+    """执行 bpy.ops.object.bake，优先 EXTEND margin，避免 ADJACENT_FACES 崩溃。"""
+    scene = bpy.context.scene
+    try:
+        scene.render.bake.margin_type = 'EXTEND'
+    except Exception:
+        pass
+    scene.render.bake.margin = int(margin)
+
+    bake_params = {
+        'use_selected_to_active': True,
+        'cage_extrusion': float(cage_extrusion),
+        'margin': int(margin),
+    }
+    try:
+        bake_params['margin_type'] = 'EXTEND'
+    except Exception:
+        pass
+    if normal_space:
+        bake_params['normal_space'] = normal_space
+
+    try:
+        bpy.ops.object.bake(type=bake_type, **bake_params)
+        return
+    except TypeError:
+        bake_params.pop('margin_type', None)
+        try:
+            bpy.ops.object.bake(type=bake_type, **bake_params)
+            return
+        except Exception:
+            pass
+    except Exception as e:
+        log(f'⚠️ 烘焙失败(margin={margin}): {e}，尝试 margin=0…')
+
+    bake_params['margin'] = 0
+    scene.render.bake.margin = 0
+    bake_params.pop('margin_type', None)
+    bpy.ops.object.bake(type=bake_type, **bake_params)
+
+
+def restore_color_management(cm_backup):
+    if not cm_backup:
+        return
+    scene = bpy.context.scene
+    try:
+        vt = cm_backup.get('view_transform', 'Standard')
+        look = cm_backup.get('look', 'None')
+        try:
+            scene.view_settings.view_transform = vt
+        except Exception:
+            for cand in ('AgX', 'Filmic', 'Standard', 'Raw'):
+                try:
+                    scene.view_settings.view_transform = cand
+                    break
+                except Exception:
+                    continue
+        try:
+            scene.view_settings.look = look
+        except Exception:
+            scene.view_settings.look = 'None'
+        log(f"🔧 已还原色管: {scene.view_settings.view_transform} / {scene.view_settings.look}")
+    except Exception as e:
+        log(f'⚠️ 还原色管失败: {e}')
 
 def setup_high_poly_source(obj, attr_name):
     if not obj.data.materials:
@@ -202,6 +277,138 @@ def apply_object_transforms(obj):
     bpy.context.view_layer.objects.active = obj
     bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
 
+
+def objects_roughly_overlap(high_obj, low_obj, cage_extrusion):
+    """用包围盒判断高低模是否足够接近，可供射线命中。"""
+    high_center, high_dims = world_bbox_info(high_obj)
+    low_center, low_dims = world_bbox_info(low_obj)
+    center_dist = (high_center - low_center).length
+    avg_half = (max(high_dims) + max(low_dims)) * 0.25
+    limit = avg_half + float(cage_extrusion) * 2.0 + 1e-4
+    return center_dist <= limit, center_dist, limit
+
+
+def estimate_cage_extrusion(high_obj, low_obj, manual_cage=None):
+    """按模型尺寸估算笼外扩（米）。
+
+    约取 max 边长的 0.5%，夹在 [0.001, 0.02]，且不超过 min 边的 15%。
+    自动笼模式直接使用返回值，勿再与偏大手动默认值取 max。
+    """
+    _, high_dims = world_bbox_info(high_obj)
+    _, low_dims = world_bbox_info(low_obj)
+    dims = [max(float(a), float(b)) for a, b in zip(high_dims, low_dims)]
+    max_dim = max(max(dims), 1e-6)
+    min_dim = max(min(dims), 1e-6)
+    auto = max_dim * 0.005
+    auto = max(0.001, min(auto, 0.02))
+    auto = min(auto, min_dim * 0.15)
+    auto = max(0.001, float(auto))
+    return auto, auto
+
+
+def triangulate_oversized_faces(obj, *, area_ratio=8.0, ngon_ratio=5.0, refine_poke=False):
+    """拆 n-gon；可选受限 poke（仅 Remesh 后开启，避免用户低模面数暴涨）。"""
+    import bmesh
+
+    if obj is None or obj.type != 'MESH' or obj.data is None:
+        return 0
+    mesh = obj.data
+    faces_before = len(mesh.polygons)
+    total = 0
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.faces.ensure_lookup_table()
+        if not bm.faces:
+            return 0
+        to_tri = [f for f in bm.faces if len(f.verts) >= 5]
+        if to_tri:
+            bmesh.ops.triangulate(bm, faces=to_tri)
+            total += len(to_tri)
+            bm.to_mesh(mesh)
+            mesh.update()
+        if refine_poke:
+            max_faces = max(faces_before * 2, faces_before + 1000)
+            for _ in range(3):
+                if len(mesh.polygons) >= max_faces:
+                    break
+                bm.free()
+                bm = bmesh.new()
+                bm.from_mesh(mesh)
+                bm.faces.ensure_lookup_table()
+                areas = [f.calc_area() for f in bm.faces]
+                if not areas:
+                    break
+                median = max(float(sorted(areas)[len(areas) // 2]), 1e-12)
+                big_thresh = median * float(area_ratio)
+                targets = [f for f in bm.faces if f.calc_area() > big_thresh]
+                if not targets:
+                    break
+                budget = max(1, max_faces - len(bm.faces))
+                targets = targets[:budget]
+                n = len(targets)
+                bmesh.ops.poke(bm, faces=targets)
+                bm.to_mesh(mesh)
+                mesh.update()
+                total += n
+    finally:
+        bm.free()
+    if total:
+        kind = "n-gon三角化+受限poke" if refine_poke else "n-gon三角化"
+        log(f'✂ 已{kind}: {total} 处（面数 {faces_before} → {len(mesh.polygons)}）')
+    return total
+
+
+def shrinkwrap_low_to_high(low_obj, high_obj, *, offset=0.0):
+    """将低模顶点吸附到高模表面（需已大致重合）。"""
+    if low_obj is None or high_obj is None:
+        return False
+    if low_obj.type != 'MESH' or high_obj.type != 'MESH':
+        return False
+
+    for o in bpy.context.view_layer.objects:
+        try:
+            o.select_set(False)
+        except Exception:
+            pass
+    low_obj.select_set(True)
+    bpy.context.view_layer.objects.active = low_obj
+    if low_obj.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+    old = low_obj.modifiers.get('BakeHTL_Shrinkwrap')
+    if old:
+        low_obj.modifiers.remove(old)
+
+    mod = low_obj.modifiers.new('BakeHTL_Shrinkwrap', 'SHRINKWRAP')
+    mod.target = high_obj
+    mod.wrap_method = 'NEAREST_SURFACEPOINT'
+    try:
+        mod.wrap_mode = 'ON_SURFACE'
+    except Exception:
+        pass
+    try:
+        mod.offset = float(offset)
+    except Exception:
+        pass
+
+    try:
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+    except Exception as e:
+        try:
+            bpy.ops.object.convert(target='MESH')
+        except Exception as e2:
+            log(f'⚠️ Shrinkwrap 应用失败: {e} / {e2}')
+            leftover = low_obj.modifiers.get('BakeHTL_Shrinkwrap')
+            if leftover:
+                low_obj.modifiers.remove(leftover)
+            return False
+
+    bpy.context.view_layer.update()
+    log(f'📌 已将低模吸附到高模表面: {low_obj.name} → {high_obj.name}')
+    return True
+
+
 def align_high_to_low(high_obj, low_obj, scale_tol=0.02):
     """将高模对齐到低模：应用导入变换、统一缩放、对齐包围盒中心。
     Selected-to-Active 烘焙要求高低模在世界空间重合；FBX/OBJ 常带位移、90°旋转或单位缩放差异。
@@ -251,7 +458,12 @@ def default_config():
     cfg.read_string("""
 [bake_global]
 resolution = 2048
-cage_extrusion = 0.1
+cage_extrusion = 0.005
+margin = 8
+auto_cage = True
+align_objects = True
+remesh_level = 7
+merge_angle = 30
 use_adaptive_sampling = True
 adaptive_threshold = 0.01
 
@@ -291,6 +503,7 @@ def run_bake(
     log_callback=None,
     progress_callback=None,
     align=True,
+    auto_cage=True,
 ):
     """执行高低模烘焙。可供 Blender CLI 脚本与插件共用。"""
     global _log_callback, _progress_callback
@@ -301,6 +514,7 @@ def run_bake(
     _save_temp = bool(save_temp_image)
     _save_composite = bool(save_composite_image)
     _save_separate = bool(save_separate_image)
+    cm_backup = None
 
     if config is None:
         config = default_config()
@@ -315,13 +529,20 @@ def run_bake(
     if "bake_global" not in config:
         raise RuntimeError("config 缺少 [bake_global] 段")
 
+    # config 可覆盖 align / auto_cage
+    global_sec = config['bake_global']
+    if 'align_objects' in global_sec:
+        align = global_sec.getboolean('align_objects', fallback=align)
+    if 'auto_cage' in global_sec:
+        auto_cage = global_sec.getboolean('auto_cage', fallback=auto_cage)
+
     if clear_scene:
         try:
             bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
         except Exception:
             bpy.ops.wm.read_factory_settings(use_empty=True)
 
-    cage_extrusion = setup_render_engine(config)
+    cage_extrusion, cm_backup, bake_margin = setup_render_engine(config)
 
     if not (export_glb or export_fbx or export_obj):
         export_glb = True
@@ -419,6 +640,36 @@ def run_bake(
         if align:
             log("🔧 正在对齐高低模（应用导入变换并匹配包围盒）...")
             align_high_to_low(high_obj, low_obj)
+        else:
+            ok, dist, limit = objects_roughly_overlap(high_obj, low_obj, cage_extrusion)
+            if not ok:
+                raise RuntimeError(
+                    f"高低模未重合：中心距离 {dist:.4f}m，当前笼外扩仅允许约 {limit:.4f}m。"
+                    f"请开启「烘焙前对齐高低模」，或手动把高低模叠到同一位置后再烘焙。"
+                )
+            log(f"🔧 已跳过对齐，中心距离 {dist:.4f}m（阈值 {limit:.4f}m）")
+
+        # 已有低模不做三角化/poke：烘焙不要求三角网格，拆 n-gon 会暴涨面数
+
+        try:
+            shrinkwrap_low_to_high(low_obj, high_obj, offset=0.0)
+        except Exception as e:
+            log(f"⚠️ 低模吸附高模跳过: {e}")
+
+        if auto_cage:
+            cage_extrusion, _auto_v = estimate_cage_extrusion(high_obj, low_obj)
+            bpy.context.scene.render.bake.cage_extrusion = cage_extrusion
+            log(f"🔧 自动笼外扩: {cage_extrusion:.4f}m（按包围盒估算，避免打穿薄壁）")
+        else:
+            bpy.context.scene.render.bake.cage_extrusion = float(cage_extrusion)
+            log(f"🔧 笼外扩: {cage_extrusion:.4f}m（手动）")
+
+        # 烘焙前必须有 UV（Remesh / 部分导入会丢 UV）
+        if not has_valid_uv(low_obj):
+            log("🧭 低模缺少有效 UV，开始自动展开…")
+            ensure_smart_uv(low_obj, force=True)
+        if not has_valid_uv(low_obj):
+            raise RuntimeError(f'低模 "{low_obj.name}" 仍无有效 UV，无法烘焙')
 
         low_name = low_p_filename
         baked_imgs = {}
@@ -466,18 +717,16 @@ def run_bake(
             low_obj.select_set(True)
             bpy.context.view_layer.objects.active = low_obj
 
-            margin = 16
-            log(f"   正在烘焙 {m['k']}...")
+            margin = bake_margin
+            log(f"   正在烘焙 {m['k']}... (margin={margin}, EXTEND)")
 
-            bake_params = {
-                "use_selected_to_active": True,
-                "cage_extrusion": cage_extrusion,
-                "margin": margin,
-            }
-            if m["type"] == "NORMAL":
-                bake_params["normal_space"] = "TANGENT"
-
-            bpy.ops.object.bake(type=m["type"], **bake_params)
+            normal_space = "TANGENT" if m["type"] == "NORMAL" else None
+            safe_object_bake(
+                m["type"],
+                cage_extrusion=cage_extrusion,
+                margin=margin,
+                normal_space=normal_space,
+            )
 
             set_sub_prog(90)
             save_image(img, temp_dir / f"{low_name}_{m['suf']}.png")
@@ -692,25 +941,405 @@ def run_bake(
         log(f"详细堆栈:\\n{traceback.format_exc()}")
         raise
     finally:
+        try:
+            restore_color_management(cm_backup)
+        except Exception:
+            pass
         _log_callback = None
         _progress_callback = None
 
 
-def _cli_main():
+# ---------- 自动低模 / 烘培低模 ----------
+
+AUTO_REMESH_NAME = "BakeHTL_Remesh"
+AUTO_DECIMATE_NAME = "BakeHTL_Decimate"
+
+
+def remove_existing_auto_modifiers(obj):
+    if obj is None:
+        return
+    for name in (AUTO_REMESH_NAME, AUTO_DECIMATE_NAME):
+        mod = obj.modifiers.get(name)
+        if mod:
+            obj.modifiers.remove(mod)
+
+
+def add_auto_low_modifiers(obj, *, octree_depth=7, merge_angle_deg=30.0):
+    """Remesh(SHARP) + Decimate(平面溶解)。"""
+    import math
+
+    if obj is None or obj.type != "MESH":
+        raise RuntimeError("自动低模需要网格物体")
+
+    for o in bpy.context.view_layer.objects:
+        try:
+            o.select_set(False)
+        except Exception:
+            pass
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    if obj.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+    remove_existing_auto_modifiers(obj)
+
+    remesh = obj.modifiers.new(AUTO_REMESH_NAME, "REMESH")
+    remesh.mode = "SHARP"
+    remesh.octree_depth = int(octree_depth)
+    try:
+        remesh.scale = 0.9
+    except Exception:
+        pass
+    try:
+        remesh.use_remove_disconnected = True
+    except Exception:
+        pass
+    try:
+        remesh.threshold = 1.0
+    except Exception:
+        pass
+    try:
+        remesh.sharpness = 1.0
+    except Exception:
+        pass
+    try:
+        remesh.use_smooth_shade = False
+    except Exception:
+        pass
+
+    decimate = obj.modifiers.new(AUTO_DECIMATE_NAME, "DECIMATE")
+    decimate.decimate_type = "DISSOLVE"
+    decimate.angle_limit = math.radians(float(merge_angle_deg))
+    try:
+        decimate.delimit = {"NORMAL", "SHARP", "SEAM", "MATERIAL"}
+    except Exception:
+        try:
+            decimate.delimit = {"NORMAL"}
+        except Exception:
+            pass
+    try:
+        decimate.use_dissolve_boundaries = False
+    except Exception:
+        pass
+
+    log(
+        f"🧩 已为 {obj.name} 添加自动低模修改器："
+        f"Remesh(SHARP) 细分级别={octree_depth}，"
+        f"Decimate 合并角度={merge_angle_deg:.0f}°"
+    )
+    return remesh, decimate
+
+
+def duplicate_as_low(high_obj):
+    for o in bpy.context.view_layer.objects:
+        try:
+            o.select_set(False)
+        except Exception:
+            pass
+    high_obj.select_set(True)
+    bpy.context.view_layer.objects.active = high_obj
+    bpy.ops.object.duplicate(linked=False)
+    low = bpy.context.active_object
+    low.name = f"{high_obj.name}_Low"
+    remove_existing_auto_modifiers(low)
+    log(f"📄 已复制高模为低模: {low.name}")
+    return low
+
+
+def apply_all_modifiers(obj):
+    if obj is None or obj.type != "MESH" or not obj.modifiers:
+        return []
+    for o in bpy.context.view_layer.objects:
+        try:
+            o.select_set(False)
+        except Exception:
+            pass
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    if obj.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    applied = []
+    while obj.modifiers:
+        name = obj.modifiers[0].name
+        try:
+            bpy.ops.object.modifier_apply(modifier=name)
+            applied.append(name)
+        except Exception as e:
+            log(f"⚠️ 无法应用修改器 {name}: {e}，改用 Convert→Mesh")
+            try:
+                bpy.ops.object.convert(target="MESH")
+            except Exception as e2:
+                log(f"❌ 应用修改器失败: {e2}")
+            break
+    if applied:
+        log(f"🔧 已应用修改器: {', '.join(applied)}")
+        log(
+            f"ℹ️ 应用后保留 Decimate 面数（含 n-gon）: {len(obj.data.polygons)} 面"
+            f"——不做三角化/poke，否则面数会从数千暴涨到数万"
+        )
+    # Remesh 会毁掉 UV，必须重建
+    try:
+        ensure_smart_uv(obj)
+    except Exception as e:
+        log(f"⚠️ 自动展 UV 失败: {e}")
+    return applied
+
+
+def has_valid_uv(obj, area_eps=1e-12):
+    if obj is None or obj.type != "MESH" or not obj.data.uv_layers:
+        return False
+    import bmesh
+
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        uv_layer = bm.loops.layers.uv.active
+        if uv_layer is None:
+            return False
+        for face in bm.faces:
+            uvs = [loop[uv_layer].uv for loop in face.loops]
+            if len(uvs) < 3:
+                continue
+            area = 0.0
+            for i in range(len(uvs)):
+                a = uvs[i]
+                b = uvs[(i + 1) % len(uvs)]
+                area += a.x * b.y - b.x * a.y
+            if abs(area) * 0.5 > area_eps:
+                return True
+        return False
+    finally:
+        bm.free()
+
+
+def ensure_smart_uv(obj, force=False):
+    """确保低模有可用 UV；Remesh 后强制智能 UV 投射。"""
+    import math
+
+    if obj is None or obj.type != "MESH":
+        return False
+    if not force and has_valid_uv(obj):
+        return False
+
+    mesh = obj.data
+    if not mesh.uv_layers:
+        mesh.uv_layers.new(name="UVMap")
+    mesh.uv_layers.active = mesh.uv_layers[0]
+
+    for o in bpy.context.view_layer.objects:
+        try:
+            o.select_set(False)
+        except Exception:
+            pass
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    if obj.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    angle_rad = math.radians(66.0)
+    kwargs = {
+        "angle_limit": angle_rad,
+        "island_margin": 0.0,
+        "area_weight": 0.0,
+        "correct_aspect": True,
+        "scale_to_bounds": False,
+    }
+    try:
+        kwargs["margin_method"] = "SCALED"
+        kwargs["rotate_method"] = "AXIS_ALIGNED_Y"
+        bpy.ops.uv.smart_project(**kwargs)
+    except TypeError:
+        kwargs.pop("margin_method", None)
+        kwargs.pop("rotate_method", None)
+        try:
+            bpy.ops.uv.smart_project(**kwargs)
+        except TypeError:
+            bpy.ops.uv.smart_project(angle_limit=angle_rad, island_margin=0.0)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.context.view_layer.update()
+    log(f"🧭 已用「智能 UV 投射」为 {obj.name} 生成 UV（Remesh 后重建）")
+    return True
+
+
+def run_auto_low(
+    high_path,
+    out_low_path,
+    config=None,
+    *,
+    remesh_level=7,
+    merge_angle=30.0,
+    export_glb=False,
+    export_fbx=True,
+    export_obj=False,
+    log_callback=None,
+    progress_callback=None,
+):
+    """从高模生成低模并导出（不烘焙）。"""
+    global _log_callback, _progress_callback
+    _log_callback = log_callback
+    _progress_callback = progress_callback
+
+    if config is None:
+        config = default_config()
+
+    try:
+        bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    except Exception:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    set_main_prog(5)
+    log("▶ 自动低模…")
+    high_obj = load_mesh(Path(high_path))
+    if not high_obj:
+        raise RuntimeError("无法导入高模文件")
+
+    set_main_prog(20)
+    low_obj = duplicate_as_low(high_obj)
+    add_auto_low_modifiers(low_obj, octree_depth=remesh_level, merge_angle_deg=merge_angle)
+    set_main_prog(50)
+    apply_all_modifiers(low_obj)
+    set_main_prog(70)
+
+    out_low_path = Path(out_low_path)
+    out_low_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if not (export_glb or export_fbx or export_obj):
+        # 按后缀推断
+        ext = out_low_path.suffix.lower()
+        if ext == ".glb":
+            export_glb = True
+        elif ext == ".obj":
+            export_obj = True
+        else:
+            export_fbx = True
+            if not out_low_path.suffix:
+                out_low_path = out_low_path.with_suffix(".fbx")
+
+    exported = []
+    stem = out_low_path.with_suffix("")
+    if export_fbx:
+        p = Path(f"{stem}.fbx") if export_glb or export_obj else out_low_path.with_suffix(".fbx")
+        if out_low_path.suffix.lower() == ".fbx":
+            p = out_low_path
+        export_model(low_obj, p, "FBX")
+        exported.append(p)
+    if export_glb:
+        p = out_low_path if out_low_path.suffix.lower() == ".glb" else Path(f"{stem}.glb")
+        export_model(low_obj, p, "GLB")
+        exported.append(p)
+    if export_obj:
+        p = out_low_path if out_low_path.suffix.lower() == ".obj" else Path(f"{stem}.obj")
+        export_model(low_obj, p, "OBJ")
+        exported.append(p)
+
+    set_main_prog(100)
+    log("✨ 自动低模完成！")
+    print("TASK_COMPLETE:SUCCESS", flush=True)
+    _log_callback = None
+    _progress_callback = None
+    return {"ok": True, "exported": [str(p) for p in exported], "low_obj": low_obj.name}
+
+
+def run_bake_low(
+    high_path,
+    low_path,
+    out_base,
+    config=None,
+    *,
+    remesh_level=7,
+    merge_angle=30.0,
+    save_temp_image=False,
+    save_composite_image=False,
+    save_separate_image=False,
+    export_glb=True,
+    export_fbx=False,
+    export_obj=False,
+    log_callback=None,
+    progress_callback=None,
+):
+    """自动低模后再高低模烘焙。low_path 可为 '-' / 空表示从高模复制。"""
+    global _log_callback, _progress_callback
+    _log_callback = log_callback
+    _progress_callback = progress_callback
+
+    if config is None:
+        config = default_config()
+
+    try:
+        bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    except Exception:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    log("▶ 烘培低模…")
+    set_main_prog(5)
+    high_obj = load_mesh(Path(high_path))
+    if not high_obj:
+        raise RuntimeError("无法导入高模文件")
+
+    low_path_s = str(low_path) if low_path is not None else ""
+    use_existing = (
+        low_path_s
+        and low_path_s not in ("-", ".", "")
+        and Path(low_path_s).exists()
+    )
+    if use_existing:
+        log(f"📥 使用已有低模: {low_path_s}（跳过自动 Remesh）")
+        low_obj = load_mesh(Path(low_path_s))
+        if not low_obj:
+            raise RuntimeError("无法导入低模文件")
+        set_main_prog(25)
+    else:
+        low_obj = duplicate_as_low(high_obj)
+        set_main_prog(15)
+        add_auto_low_modifiers(low_obj, octree_depth=remesh_level, merge_angle_deg=merge_angle)
+        apply_all_modifiers(low_obj)
+        set_main_prog(25)
+        # 仅新生成的自动低模另存旁路文件
+        try:
+            out_base_p = Path(out_base)
+            side_low = out_base_p.parent / f"{out_base_p.name}_auto_low.fbx"
+            export_model(low_obj, side_low, "FBX")
+            log(f"💾 已另存自动低模: {side_low.name}")
+        except Exception as e:
+            log(f"⚠️ 另存自动低模跳过: {e}")
+
+    return run_bake(
+        high_path,
+        low_path if use_existing else high_path,
+        out_base,
+        config,
+        save_temp_image=save_temp_image,
+        save_composite_image=save_composite_image,
+        save_separate_image=save_separate_image,
+        export_glb=export_glb,
+        export_fbx=export_fbx,
+        export_obj=export_obj,
+        clear_scene=False,
+        high_obj=high_obj,
+        low_obj=low_obj,
+        log_callback=log_callback,
+        progress_callback=progress_callback,
+    )
+
+
+def _resolve_config_path() -> Path:
     script_dir = Path(__file__).resolve().parent
-    candidates = [
-        script_dir.parent / "config" / "config.ini",
-        script_dir / "config.ini",
-        Path.cwd() / "config" / "config.ini",
-        Path.cwd() / "config.ini",
-    ]
-    config_path = next((p for p in candidates if p.exists()), candidates[0])
+    local = script_dir / "config.ini"
+    if local.exists():
+        return local
+    repo = script_dir.parent / "config" / "config.ini"
+    return repo if repo.exists() else local
+
+
+def _cli_main():
+    config_path = _resolve_config_path()
     config = configparser.ConfigParser()
     if config_path.exists():
         config.read(config_path, encoding="utf-8")
     else:
         config = default_config()
-        log(f"⚠️ 未找到 config.ini，使用内置默认配置（期望路径: {candidates[0]}）")
 
     if "bake_global" not in config:
         log("💥 错误: config.ini 缺少 [bake_global] 段")
@@ -721,34 +1350,84 @@ def _cli_main():
         sys.exit(1)
 
     args = sys.argv[sys.argv.index("--") + 1 :]
-    if len(args) < 3:
-        log("💥 错误: 需要 high low out_base 三个参数")
+    if not args:
+        log("💥 错误: 缺少参数")
         sys.exit(1)
 
-    high_p, low_p, out_base = Path(args[0]), Path(args[1]), Path(args[2])
-    save_temp = len(args) > 3 and args[3] == "1"
-    save_comp = len(args) > 4 and args[4] == "1"
-    save_sep = len(args) > 5 and args[5] == "1"
-    format_string = args[6] if len(args) > 6 else "1,0,0"
-    parts = format_string.split(",")
-    export_glb = len(parts) > 0 and parts[0] == "1"
-    export_fbx = len(parts) > 1 and parts[1] == "1"
-    export_obj = len(parts) > 2 and parts[2] == "1"
+    # 兼容：首参为模式，或直接 high/low/out（旧版 bake）
+    mode = "bake"
+    if args[0] in ("bake", "auto_low", "bake_low"):
+        mode = args[0]
+        args = args[1:]
+
+    remesh_level = int(config["bake_global"].get("remesh_level", 7))
+    merge_angle = float(config["bake_global"].get("merge_angle", 30))
 
     try:
-        run_bake(
-            high_p,
-            low_p,
-            out_base,
-            config,
-            save_temp_image=save_temp,
-            save_composite_image=save_comp,
-            save_separate_image=save_sep,
-            export_glb=export_glb,
-            export_fbx=export_fbx,
-            export_obj=export_obj,
-            clear_scene=True,
-        )
+        if mode == "auto_low":
+            if len(args) < 2:
+                log("💥 错误: auto_low 需要 high out_low")
+                sys.exit(1)
+            high_p, out_low = Path(args[0]), Path(args[1])
+            format_string = args[2] if len(args) > 2 else "0,1,0"
+            parts = format_string.split(",")
+            run_auto_low(
+                high_p,
+                out_low,
+                config,
+                remesh_level=remesh_level,
+                merge_angle=merge_angle,
+                export_glb=len(parts) > 0 and parts[0] == "1",
+                export_fbx=len(parts) > 1 and parts[1] == "1",
+                export_obj=len(parts) > 2 and parts[2] == "1",
+            )
+        elif mode == "bake_low":
+            if len(args) < 3:
+                log("💥 错误: bake_low 需要 high low_or_- out_base")
+                sys.exit(1)
+            high_p, low_p, out_base = Path(args[0]), Path(args[1]), Path(args[2])
+            save_temp = len(args) > 3 and args[3] == "1"
+            save_comp = len(args) > 4 and args[4] == "1"
+            save_sep = len(args) > 5 and args[5] == "1"
+            format_string = args[6] if len(args) > 6 else "1,0,0"
+            parts = format_string.split(",")
+            run_bake_low(
+                high_p,
+                low_p,
+                out_base,
+                config,
+                remesh_level=remesh_level,
+                merge_angle=merge_angle,
+                save_temp_image=save_temp,
+                save_composite_image=save_comp,
+                save_separate_image=save_sep,
+                export_glb=len(parts) > 0 and parts[0] == "1",
+                export_fbx=len(parts) > 1 and parts[1] == "1",
+                export_obj=len(parts) > 2 and parts[2] == "1",
+            )
+        else:
+            if len(args) < 3:
+                log("💥 错误: 需要 high low out_base 三个参数")
+                sys.exit(1)
+            high_p, low_p, out_base = Path(args[0]), Path(args[1]), Path(args[2])
+            save_temp = len(args) > 3 and args[3] == "1"
+            save_comp = len(args) > 4 and args[4] == "1"
+            save_sep = len(args) > 5 and args[5] == "1"
+            format_string = args[6] if len(args) > 6 else "1,0,0"
+            parts = format_string.split(",")
+            run_bake(
+                high_p,
+                low_p,
+                out_base,
+                config,
+                save_temp_image=save_temp,
+                save_composite_image=save_comp,
+                save_separate_image=save_sep,
+                export_glb=len(parts) > 0 and parts[0] == "1",
+                export_fbx=len(parts) > 1 and parts[1] == "1",
+                export_obj=len(parts) > 2 and parts[2] == "1",
+                clear_scene=True,
+            )
     except Exception:
         sys.exit(1)
 

@@ -2,47 +2,58 @@
 
 # Blender High-to-Low Bake Tool
 
-Author: 晦冥 · Version 2.3
+Author: 晦冥 · Desktop GUI **2.3** · Blender add-on **2.7.8**
 
 Bake high-poly materials onto low-poly UVs and export PBR-ready GLB / FBX / OBJ.
 
-## Layout
+## Branches
+
+| Branch | Purpose |
+|--------|---------|
+| **main** | Full repo (GUI + add-on + docs) |
+| **gui** | Python desktop GUI only |
+| **addon** | Blender add-on only |
+
+For AI / MCP batch control (button semantics, remesh/decimate params, CLI & operators):
+
+→ **[docs/MCP_BATCH.md](docs/MCP_BATCH.md)** (Chinese, detailed)
+
+## Layout (main)
 
 ```
 .
-├── README.md
-├── run.bat                 # launch desktop GUI
-├── src/                    # source code
-│   ├── bake_launcher_gui.py
-│   ├── bake_logic.py
-│   └── requirements.txt
-├── config/
-│   └── config.ini          # default settings
-└── addon/
-    └── bake_high_to_low/   # Blender add-on
+├── README.md / README.zh-CN.md
+├── run.bat
+├── docs/MCP_BATCH.md
+├── src/          # desktop GUI + bake_logic CLI
+├── config/       # default config.ini
+└── addon/bake_high_to_low/
 ```
 
-## Desktop app (Python)
+## Actions (summary)
 
-1. Install [Python 3.10+](https://www.python.org/) (enable Tcl/Tk) and [Blender 4.2+](https://www.blender.org/)
-2. (Optional) `pip install -r src/requirements.txt`
-3. Double-click `run.bat` in the repo root
-4. In **Settings**, point to your local `blender.exe`, pick high/low meshes, then run
+| Button | Meaning | Typical input |
+|--------|---------|---------------|
+| **自动低模** (Auto Low) | Remesh(Sharp)+Decimate(Planar) only, no bake | 1 high mesh |
+| **烘培低模** (Bake Low) | Auto-generate low, then bake PBR | 1 high mesh |
+| **烘培材质** (Bake Materials) | Bake maps onto existing low (formerly “Start Bake”) | high + low |
+
+| UI param | Config key | Blender meaning | User meaning |
+|----------|------------|-----------------|--------------|
+| 细分级别 | `remesh_level` | Remesh Sharp `octree_depth` | Higher → finer / more faces (default 7) |
+| 合并角度 | `merge_angle` | Decimate Planar `angle_limit` (°) | Higher → more merge / fewer faces (default 30) |
+
+## Desktop app
+
+1. Install Python 3.10+ (Tcl/Tk) and Blender 4.2+
+2. Optional: `pip install -r src/requirements.txt`
+3. Double-click `run.bat`
+4. Set `blender.exe` under Settings, then run
 
 ## Blender add-on
 
-1. Zip `addon/bake_high_to_low` (zip root must contain `__init__.py`)
-2. Blender → Edit → Preferences → Add-ons → Install
-3. After enabling: 3D Viewport → **N** → sidebar **Tool**
-
-You can also copy `addon/bake_high_to_low` into Blender's `scripts/addons/`.
-
-## Notes
-
-- Baking uses Cycles Selected-to-Active and auto-aligns high/low meshes (FBX/OBJ offset, rotation, scale)
-- Config lives at `config/config.ini` and can be edited from the GUI
-- Release assets (EXE / add-on zip) are prebuilt; this repo keeps source only
+Zip `addon/bake_high_to_low` (or use the **addon** branch folder) → Preferences → Add-ons → Install → sidebar **Tool**.
 
 ## License
 
-Use freely; keep author credit「晦冥」.
+Free to use; keep author credit「晦冥」.

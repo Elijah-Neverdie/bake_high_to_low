@@ -5,10 +5,10 @@
 bl_info = {
     "name": "Blender 高低模烘焙工具",
     "author": "晦冥",
-    "version": (2, 3, 0),
-    "blender": (4, 2, 0),
+    "version": (2, 7, 8),
+    "blender": (4, 0, 0),
     "location": "View3D > Sidebar > Tool",
-    "description": "高低模贴图烘焙：支持文件路径 / 场景物体、多格式导出与批处理",
+    "description": "高低模烘焙：双选自动判定、自动低模（Remesh+Decimate）、鼠标进度条",
     "category": "Bake",
 }
 

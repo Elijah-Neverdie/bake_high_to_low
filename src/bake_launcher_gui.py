@@ -30,36 +30,22 @@ def extract_version_from_name(name: str) -> str:
     match = re.search(r'(\d+\.\d+(?:\.\d+)?)', name)
     return match.group(1) if match else name
 
-def get_project_root() -> Path:
-    """仓库根目录（含 config/、src/、addon/）。"""
+def _resolve_config_file() -> Path:
+    """优先脚本旁 config.ini；仓库布局则回退到 ../config/config.ini。"""
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
+        return Path(sys.executable).parent / "config.ini"
+    here = Path(__file__).resolve().parent
+    local = here / "config.ini"
+    if local.exists():
+        return local
+    repo = here.parent / "config" / "config.ini"
+    if repo.exists():
+        return repo
+    return local
 
-def get_src_dir() -> Path:
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        return Path(sys._MEIPASS)
-    return Path(__file__).resolve().parent
 
-def get_bake_logic_path() -> Path:
-    p = get_src_dir() / "bake_logic.py"
-    if p.exists():
-        return p
-    return get_project_root() / "src" / "bake_logic.py"
+CONFIG_FILE = _resolve_config_file()
 
-def get_config_path() -> Path:
-    """可写配置：优先仓库 config/config.ini；exe 旁则用同目录 config.ini。"""
-    if getattr(sys, "frozen", False):
-        beside = Path(sys.executable).parent / "config.ini"
-        nested = Path(sys.executable).parent / "config" / "config.ini"
-        if beside.exists():
-            return beside
-        if nested.exists():
-            return nested
-        return beside
-    return get_project_root() / "config" / "config.ini"
-
-CONFIG_FILE = get_config_path()
 
 def ensure_default_config():
     config = configparser.ConfigParser()
@@ -67,7 +53,12 @@ def ensure_default_config():
     
     default_content = """[bake_global]
 resolution = 2048
-cage_extrusion = 0.1
+cage_extrusion = 0.005
+margin = 8
+auto_cage = True
+align_objects = True
+remesh_level = 7
+merge_angle = 30
 use_adaptive_sampling = True
 adaptive_threshold = 0.01
 
@@ -407,19 +398,52 @@ class BakeSettingsTab:
         self.cage_var = tk.StringVar()
         self.cage_entry = ttk.Entry(global_frame, textvariable=self.cage_var)
         self.cage_entry.grid(row=1, column=1, sticky='ew', pady=(0, 15))
-        ToolTip(self.cage_entry, "烘焙笼外扩距离（米），用于高低模不重合的情况。建议值：0.1")
-        
-        tk.Label(global_frame, text="启用自适应采样:", font=("Arial", 10), anchor='w').grid(row=2, column=0, sticky='w', pady=(0, 15))
+        ToolTip(self.cage_entry, "手动笼外扩（米）。关闭「自动笼外扩」时生效。过大易打穿薄壁导致碎裂。建议默认：0.005")
+
+        tk.Label(global_frame, text="自动笼外扩:", font=("Arial", 10), anchor='w').grid(row=2, column=0, sticky='w', pady=(0, 15))
+        self.auto_cage_var = tk.BooleanVar(value=True)
+        self.auto_cage_check = tk.Checkbutton(global_frame, variable=self.auto_cage_var, command=self.toggle_auto_cage)
+        self.auto_cage_check.grid(row=2, column=1, sticky='w', pady=(0, 15))
+        ToolTip(self.auto_cage_check, "按包围盒自动估算笼外扩（约 max边×0.5%，并限制不超过 min边×15%），避免打穿薄壁。建议启用")
+
+        tk.Label(global_frame, text="烘焙前对齐高低模:", font=("Arial", 10), anchor='w').grid(row=3, column=0, sticky='w', pady=(0, 15))
+        self.align_var = tk.BooleanVar(value=True)
+        self.align_check = tk.Checkbutton(global_frame, variable=self.align_var)
+        self.align_check.grid(row=3, column=1, sticky='w', pady=(0, 15))
+        ToolTip(self.align_check, "Selected-to-Active 需高低模重合。导入 FBX/OBJ 后建议开启对齐")
+
+        tk.Label(global_frame, text="启用自适应采样:", font=("Arial", 10), anchor='w').grid(row=4, column=0, sticky='w', pady=(0, 15))
         self.adaptive_var = tk.BooleanVar()
         self.adaptive_check = tk.Checkbutton(global_frame, variable=self.adaptive_var, command=self.toggle_adaptive_sampling)
-        self.adaptive_check.grid(row=2, column=1, sticky='w', pady=(0, 15))
+        self.adaptive_check.grid(row=4, column=1, sticky='w', pady=(0, 15))
         ToolTip(self.adaptive_check, "智能分配采样，提高效率。建议启用")
-        
-        tk.Label(global_frame, text="自适应阈值:", font=("Arial", 10), anchor='w').grid(row=3, column=0, sticky='w', pady=(0, 0))
+
+        tk.Label(global_frame, text="自适应阈值:", font=("Arial", 10), anchor='w').grid(row=5, column=0, sticky='w', pady=(0, 15))
         self.threshold_var = tk.StringVar()
         self.threshold_entry = ttk.Entry(global_frame, textvariable=self.threshold_var)
-        self.threshold_entry.grid(row=3, column=1, sticky='ew', pady=(0, 0))
+        self.threshold_entry.grid(row=5, column=1, sticky='ew', pady=(0, 15))
         ToolTip(self.threshold_entry, "自适应采样的噪声阈值（越小越精细）。建议值：0.01，必须≥0")
+
+        ttk.Separator(global_frame, orient='horizontal').grid(row=6, column=0, columnspan=2, sticky='ew', pady=10)
+
+        tk.Label(global_frame, text="自动低模", font=("Arial", 10, "bold"), anchor='w').grid(row=7, column=0, columnspan=2, sticky='w', pady=(0, 10))
+
+        tk.Label(global_frame, text="细分级别:", font=("Arial", 10), anchor='w').grid(row=8, column=0, sticky='w', pady=(0, 15))
+        self.remesh_level_var = tk.StringVar(value="7")
+        self.remesh_level_combo = ttk.Combobox(
+            global_frame, textvariable=self.remesh_level_var,
+            values=["4", "5", "6", "7", "8", "9", "10"], state="readonly"
+        )
+        self.remesh_level_combo.grid(row=8, column=1, sticky='ew', pady=(0, 15))
+        ToolTip(self.remesh_level_combo, "Remesh（Sharp）八叉树深度。越大越密。默认：7")
+
+        tk.Label(global_frame, text="合并角度:", font=("Arial", 10), anchor='w').grid(row=9, column=0, sticky='w', pady=(0, 0))
+        self.merge_angle_var = tk.StringVar(value="30")
+        self.merge_angle_entry = ttk.Entry(global_frame, textvariable=self.merge_angle_var)
+        self.merge_angle_entry.grid(row=9, column=1, sticky='ew', pady=(0, 0))
+        self.merge_angle_entry.bind("<FocusOut>", self._on_merge_angle_focus_out)
+        self.merge_angle_entry.bind("<Return>", self._on_merge_angle_focus_out)
+        ToolTip(self.merge_angle_entry, "Decimate 平面溶解角度限制（度）。过大易跨硬边。默认：30，范围 2~45")
         
         ttk.Separator(frame, orient='horizontal').pack(fill='x', padx=10, pady=20)
         
@@ -486,7 +510,15 @@ class BakeSettingsTab:
                 if 'cage_extrusion' in global_sec and global_sec['cage_extrusion']:
                     self.cage_var.set(global_sec['cage_extrusion'])
                 else:
-                    self.cage_var.set('0.1')
+                    self.cage_var.set('0.005')
+                if 'auto_cage' in global_sec:
+                    self.auto_cage_var.set(global_sec.getboolean('auto_cage', fallback=True))
+                else:
+                    self.auto_cage_var.set(True)
+                if 'align_objects' in global_sec:
+                    self.align_var.set(global_sec.getboolean('align_objects', fallback=True))
+                else:
+                    self.align_var.set(True)
                 if 'use_adaptive_sampling' in global_sec:
                     adaptive_enabled = global_sec['use_adaptive_sampling'].lower() == 'true'
                     self.adaptive_var.set(adaptive_enabled)
@@ -496,6 +528,15 @@ class BakeSettingsTab:
                     self.threshold_var.set(global_sec['adaptive_threshold'])
                 else:
                     self.threshold_var.set('0.01')
+                if 'remesh_level' in global_sec and global_sec['remesh_level']:
+                    self.remesh_level_var.set(global_sec['remesh_level'])
+                else:
+                    self.remesh_level_var.set('7')
+                if 'merge_angle' in global_sec and global_sec['merge_angle']:
+                    self.merge_angle_var.set(global_sec['merge_angle'])
+                else:
+                    self.merge_angle_var.set('30')
+                self.toggle_auto_cage()
             
             section_map = {
                 '基础色贴图': ('map_基础色', 'Albedo'),
@@ -533,18 +574,75 @@ class BakeSettingsTab:
             print(f"加载配置时出错: {e}")
     
     def bind_save_events(self):
+        # 数值输入框不要在每次按键时回写 StringVar（会打断正在输入的多位数）
         vars_to_save = [
             self.resolution_var, self.cage_var,
-            self.adaptive_var, self.threshold_var
+            self.auto_cage_var, self.align_var,
+            self.adaptive_var, self.threshold_var,
+            self.remesh_level_var,
         ]
         for var in vars_to_save:
             var.trace('w', lambda *args: self.save_config())
-        
+
+        # 合并角度：仅延迟保存原始文本，失焦时再夹紧
+        self.merge_angle_var.trace('w', lambda *args: self._schedule_save_merge_angle())
+
         for label, prefix, _ in self.map_configs:
             getattr(self, f"{prefix}_res_var").trace('w', lambda *args: self.save_config())
             getattr(self, f"{prefix}_suffix_var").trace('w', lambda *args: self.save_config())
         self.composite_suffix_var.trace('w', lambda *args: self.save_config())
-    
+
+    def _schedule_save_merge_angle(self):
+        """输入过程中只保存合法完整数值，不做夹紧回写。"""
+        try:
+            if getattr(self, "_merge_angle_save_job", None):
+                self.main_frame.after_cancel(self._merge_angle_save_job)
+        except Exception:
+            pass
+        try:
+            self._merge_angle_save_job = self.main_frame.after(400, self._save_merge_angle_raw)
+        except Exception:
+            self._save_merge_angle_raw()
+
+    def _save_merge_angle_raw(self):
+        self._merge_angle_save_job = None
+        try:
+            text = (self.merge_angle_var.get() or "").strip()
+            if not text:
+                return
+            # 允许输入中的中间态（如 "3."），仅完整可解析时写入 config
+            ang = float(text)
+            if ang != ang:  # NaN
+                return
+            self.config['bake_global']['merge_angle'] = text
+            with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+                self.config.write(f)
+        except Exception:
+            pass
+
+    def _clamp_merge_angle(self, write_back=True):
+        """失焦/开跑前夹紧到 [2, 45]，默认 30。"""
+        raw = (self.merge_angle_var.get() or "").strip()
+        try:
+            ang = float(raw) if raw else 30.0
+        except Exception:
+            ang = 30.0
+        ang = max(2.0, min(45.0, ang))
+        text = str(int(ang)) if float(ang) == int(ang) else str(ang)
+        if write_back and self.merge_angle_var.get() != text:
+            # 暂时断开，避免 set 触发递归
+            self.merge_angle_var.set(text)
+        self.config['bake_global']['merge_angle'] = text
+        return ang
+
+    def _on_merge_angle_focus_out(self, event=None):
+        self._clamp_merge_angle(write_back=True)
+        try:
+            with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+                self.config.write(f)
+        except Exception:
+            pass
+
     def save_config(self):
         try:
             if 'bake_global' not in self.config:
@@ -557,18 +655,41 @@ class BakeSettingsTab:
             
             cage = self.cage_var.get()
             if cage:
-                self.config['bake_global']['cage_extrusion'] = cage
+                # 输入中允许中间态，完整数字才写入；勿回写 Entry
+                try:
+                    float(cage)
+                    self.config['bake_global']['cage_extrusion'] = cage
+                except Exception:
+                    pass
             else:
-                self.config['bake_global']['cage_extrusion'] = '0.1'
-            
+                self.config['bake_global']['cage_extrusion'] = '0.005'
+
+            self.config['bake_global']['auto_cage'] = str(self.auto_cage_var.get())
+            self.config['bake_global']['align_objects'] = str(self.align_var.get())
+            self.config['bake_global']['margin'] = self.config['bake_global'].get('margin', '8')
+            self.config['bake_global']['remesh_level'] = self.remesh_level_var.get() or '7'
+            # 合并角度不在此处夹紧回写（见 _clamp_merge_angle）
+            try:
+                raw_ang = (self.merge_angle_var.get() or "").strip()
+                if raw_ang:
+                    float(raw_ang)
+                    self.config['bake_global']['merge_angle'] = raw_ang
+            except Exception:
+                pass
+            if 'merge_angle' not in self.config['bake_global']:
+                self.config['bake_global']['merge_angle'] = '30'
+
             self.config['bake_global']['use_adaptive_sampling'] = str(self.adaptive_var.get())
             
             threshold = self.threshold_var.get()
             if threshold:
                 try:
-                    threshold_val = max(0.0, float(threshold))
-                    self.config['bake_global']['adaptive_threshold'] = str(threshold_val)
-                except: pass
+                    # 仅校验可解析，不回写控件（避免打断 "0.0" 输入）
+                    float(threshold)
+                    if float(threshold) >= 0.0:
+                        self.config['bake_global']['adaptive_threshold'] = threshold
+                except Exception:
+                    pass
             else:
                 self.config['bake_global']['adaptive_threshold'] = '0.01'
             
@@ -609,7 +730,18 @@ class BakeSettingsTab:
     
     def toggle_adaptive_sampling(self):
         self.toggle_adaptive_threshold()
-    
+
+    def toggle_auto_cage(self):
+        """自动笼开启时禁用手动笼外扩输入。"""
+        try:
+            if self.auto_cage_var.get():
+                self.cage_entry.config(state="disabled")
+            else:
+                self.cage_entry.config(state="normal")
+        except Exception:
+            pass
+        self.save_config()
+
     def toggle_adaptive_threshold(self):
         if self.adaptive_var.get():
             self.threshold_entry.config(state="normal")
@@ -781,9 +913,15 @@ class BakeLauncher:
         # 初始化checkbox状态
         self.on_save_temp_changed()
         
-        # 开始烘焙按钮 - 精简文字为"运行"
-        self.bake_btn = tk.Button(output_frame, text="运行", command=self.start_bake, width=10, height=1, bg="#f0f0f0")
-        self.bake_btn.grid(row=0, column=1, sticky='e', padx=10)
+        # 动作按钮：单文件仅高模→自动/烘培低模；高低模齐全→烘培材质
+        btn_frame = tk.Frame(output_frame)
+        btn_frame.grid(row=0, column=1, sticky='e', padx=10)
+        self.auto_low_btn = tk.Button(btn_frame, text="自动低模", command=self.start_auto_low, width=10, height=1, bg="#f0f0f0")
+        self.auto_low_btn.pack(side='left', padx=(0, 6))
+        self.bake_low_btn = tk.Button(btn_frame, text="烘培低模", command=self.start_bake_low, width=10, height=1, bg="#f0f0f0")
+        self.bake_low_btn.pack(side='left', padx=(0, 6))
+        self.bake_btn = tk.Button(btn_frame, text="烘培材质", command=self.start_bake, width=10, height=1, bg="#f0f0f0")
+        self.bake_btn.pack(side='left')
         
         # 创建notebook
         self.file_notebook = ttk.Notebook(section1)
@@ -871,12 +1009,13 @@ class BakeLauncher:
         
         tk.Label(self.single_file_tab, text="高模文件:").grid(row=0, column=0, sticky='w', padx=10, pady=5)
         self.high_path = tk.Entry(self.single_file_tab)
+        self.high_path.bind("<KeyRelease>", self._on_paths_changed)
         self.high_path.grid(row=0, column=1, columnspan=2, sticky='ew', padx=5, pady=5)
         tk.Button(self.single_file_tab, text="浏览", command=self.browse_high).grid(row=0, column=3, sticky='e', padx=(0, 10), pady=5)
 
         tk.Label(self.single_file_tab, text="低模文件:").grid(row=1, column=0, sticky='w', padx=10, pady=5)
         self.low_path = tk.Entry(self.single_file_tab)
-        self.low_path.bind("<KeyRelease>", self.update_output_path)
+        self.low_path.bind("<KeyRelease>", self._on_paths_changed)
         self.low_path.grid(row=1, column=1, columnspan=2, sticky='ew', padx=5, pady=5)
         tk.Button(self.single_file_tab, text="浏览", command=self.browse_low).grid(row=1, column=3, sticky='e', padx=(0, 10), pady=5)
 
@@ -884,6 +1023,8 @@ class BakeLauncher:
         self.output_path = tk.Entry(self.single_file_tab)
         self.output_path.grid(row=2, column=1, columnspan=2, sticky='ew', padx=5, pady=5)
         tk.Button(self.single_file_tab, text="浏览", command=self.browse_output).grid(row=2, column=3, sticky='e', padx=(0, 10), pady=5)
+        # 初始按路径禁用/启用动作按钮
+        self.root.after(0, self._refresh_action_buttons)
         
         # 批处理标签页
         self.batch_tab = ttk.Frame(self.file_notebook)
@@ -1448,11 +1589,71 @@ class BakeLauncher:
             self.output_path.delete(0, tk.END)
             self.output_path.insert(0, os.path.normpath(str(out)))
 
+    def _on_paths_changed(self, event=None):
+        self.update_output_path()
+        self._refresh_action_buttons()
+
+    def _path_exists(self, entry):
+        try:
+            p = entry.get().strip()
+            return bool(p) and Path(p).exists()
+        except Exception:
+            return False
+
+    def _refresh_action_buttons(self):
+        """同步插件逻辑：仅高模→自动/烘培低模；高低模齐全→烘培材质。"""
+        if getattr(self, "is_baking", False):
+            self._set_action_buttons_state("disabled")
+            return
+
+        try:
+            tab = self.file_notebook.index(self.file_notebook.select())
+        except Exception:
+            tab = 0
+
+        has_high = self._path_exists(self.high_path)
+        has_low = self._path_exists(self.low_path)
+
+        # 批处理：只允许烘培材质（配对烘焙）
+        if tab != 0:
+            self.auto_low_btn.config(state="disabled")
+            self.bake_low_btn.config(state="disabled")
+            self.bake_btn.config(state="normal")
+            return
+
+        # 单文件：有低模=双物体；仅高模=单物体
+        if has_high and has_low:
+            self.auto_low_btn.config(state="disabled")
+            self.bake_low_btn.config(state="disabled")
+            self.bake_btn.config(state="normal")
+        elif has_high and not has_low:
+            self.auto_low_btn.config(state="normal")
+            self.bake_low_btn.config(state="normal")
+            self.bake_btn.config(state="disabled")
+        else:
+            self.auto_low_btn.config(state="disabled")
+            self.bake_low_btn.config(state="disabled")
+            self.bake_btn.config(state="disabled")
+
+    def _set_action_buttons_state(self, state):
+        if state == "disabled":
+            for name in ("bake_btn", "auto_low_btn", "bake_low_btn"):
+                btn = getattr(self, name, None)
+                try:
+                    if btn and btn.winfo_exists():
+                        btn.config(state="disabled")
+                except Exception:
+                    pass
+            return
+        # normal → 按路径/标签恢复
+        self._refresh_action_buttons()
+
     def browse_high(self):
         p = filedialog.askopenfilename()
         if p:
             self.high_path.delete(0, tk.END)
             self.high_path.insert(0, os.path.normpath(p))
+            self._refresh_action_buttons()
 
     def browse_low(self):
         p = filedialog.askopenfilename()
@@ -1460,6 +1661,7 @@ class BakeLauncher:
             self.low_path.delete(0, tk.END)
             self.low_path.insert(0, os.path.normpath(p))
             self.update_output_path()
+            self._refresh_action_buttons()
 
     def browse_output(self):
         p = filedialog.asksaveasfilename(defaultextension="", filetypes=[("所有文件", "*.*"), ("GLB文件", "*.glb"), ("FBX文件", "*.fbx"), ("OBJ文件", "*.obj")])
@@ -1512,40 +1714,42 @@ class BakeLauncher:
         elif "✅ 完成" in line:
             pass
 
-    def run_bake_thread(self, high, low, out_base):
+    def _blender_cmd_base(self):
+        blender_path = self.blender_exe_path
+        if not Path(blender_path).exists():
+            raise RuntimeError("Blender 路径无效，请重新选择。")
+        app_dir = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).parent
+        script_path = app_dir / "bake_logic.py"
+        if not script_path.exists():
+            raise RuntimeError("缺少 bake_logic.py 脚本！")
+        # 先把 GUI 参数写入 config，供 Blender 脚本读取 remesh 等
         try:
-            blender_path = self.blender_exe_path
-            if not Path(blender_path).exists():
-                self.log("❌ Blender 路径无效，请重新选择。")
-                return
+            self.settings_tab._clamp_merge_angle(write_back=True)
+            self.settings_tab.save_config()
+        except Exception:
+            pass
+        startupinfo = None
+        if os.name == 'nt':
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 0
+        return blender_path, script_path, startupinfo
 
-            script_path = get_bake_logic_path()
-            if not script_path.exists():
-                self.log("❌ 缺少 bake_logic.py 脚本！")
-                return
-            # 确保 Blender 能读到同目录 config：若资源在临时目录，把当前可写 config 复制过去
-            try:
-                res_cfg = script_path.parent / "config.ini"
-                if CONFIG_FILE.exists() and script_path.parent != CONFIG_FILE.parent:
-                    import shutil as _shutil
-                    _shutil.copy2(CONFIG_FILE, res_cfg)
-            except Exception as e:
-                self.log(f"⚠️ 同步 config.ini 失败: {e}")
+    def _format_flags(self):
+        save_temp_flag = "1" if self.save_temp_images_var.get() else "0"
+        save_composite_flag = "1" if self.save_composite_var.get() else "0"
+        save_separate_flag = "1" if self.save_separate_var.get() else "0"
+        format_glb = "1" if self.output_glb_var.get() else "0"
+        format_fbx = "1" if self.output_fbx_var.get() else "0"
+        format_obj = "1" if self.output_obj_var.get() else "0"
+        format_string = f"{format_glb},{format_fbx},{format_obj}"
+        return save_temp_flag, save_composite_flag, save_separate_flag, format_string
 
-            startupinfo = None
-            if os.name == 'nt':
-                startupinfo = subprocess.STARTUPINFO()
-                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                startupinfo.wShowWindow = 0
+    def run_bake_thread(self, high, low, out_base, mode="bake"):
+        try:
+            blender_path, script_path, startupinfo = self._blender_cmd_base()
+            save_temp_flag, save_composite_flag, save_separate_flag, format_string = self._format_flags()
 
-            save_temp_flag = "1" if self.save_temp_images_var.get() else "0"
-            save_composite_flag = "1" if self.save_composite_var.get() else "0"
-            save_separate_flag = "1" if self.save_separate_var.get() else "0"
-            format_glb = "1" if self.output_glb_var.get() else "0"
-            format_fbx = "1" if self.output_fbx_var.get() else "0"
-            format_obj = "1" if self.output_obj_var.get() else "0"
-            format_string = f"{format_glb},{format_fbx},{format_obj}"
-            
             selected_formats = []
             if self.output_glb_var.get():
                 selected_formats.append("GLB")
@@ -1553,14 +1757,25 @@ class BakeLauncher:
                 selected_formats.append("FBX")
             if self.output_obj_var.get():
                 selected_formats.append("OBJ")
-            
             if selected_formats:
                 self.log(f"📤 将导出格式: {', '.join(selected_formats)}")
             else:
                 self.log("⚠️ 警告：未选择任何输出格式，将使用默认GLB格式")
-            
-            cmd = [blender_path, "--background", "--python", str(script_path), "--", high, low, out_base, save_temp_flag, save_composite_flag, save_separate_flag, format_string]
-            
+
+            if mode == "bake_low":
+                low_arg = low if low and Path(low).exists() else "-"
+                cmd = [
+                    blender_path, "--background", "--python", str(script_path), "--",
+                    "bake_low", high, low_arg, out_base,
+                    save_temp_flag, save_composite_flag, save_separate_flag, format_string,
+                ]
+            else:
+                cmd = [
+                    blender_path, "--background", "--python", str(script_path), "--",
+                    "bake", high, low, out_base,
+                    save_temp_flag, save_composite_flag, save_separate_flag, format_string,
+                ]
+
             process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', startupinfo=startupinfo)
 
             for line in process.stdout:
@@ -1590,12 +1805,68 @@ class BakeLauncher:
         except Exception as e:
             self.log(f"系统错误: {e}")
         finally:
-            if self.bake_btn.winfo_exists():
-                self.bake_btn.config(state="normal")
-            
-            # 设置烘焙状态为False，允许切换标签页
             self.is_baking = False
-            
+            self._refresh_action_buttons()
+            try:
+                self.main_progress.set_direct(100)
+                self.sub_progress.set_direct(100)
+            except: pass
+
+    def run_auto_low_thread(self, high, out_low):
+        try:
+            blender_path, script_path, startupinfo = self._blender_cmd_base()
+            _, _, _, format_string = self._format_flags()
+            # 自动低模至少导出一种网格；若全关则默认 FBX
+            if format_string == "0,0,0":
+                format_string = "0,1,0"
+                self.log("⚠️ 未选输出格式，自动低模默认导出 FBX")
+
+            cmd = [
+                blender_path, "--background", "--python", str(script_path), "--",
+                "auto_low", high, out_low, format_string,
+            ]
+            process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', startupinfo=startupinfo)
+            for line in process.stdout:
+                self.parse_line(line)
+                if "TASK_COMPLETE" in line:
+                    self.main_progress.set_direct(100)
+                    self.sub_progress.set_direct(100)
+            process.wait()
+            if process.returncode == 0:
+                self.main_progress.set_direct(100)
+                self.sub_progress.set_direct(100)
+                self.log("✨ 自动低模完成！")
+                # 回填低模路径（优先 FBX）
+                out_p = Path(out_low)
+                candidates = [
+                    out_p,
+                    out_p.with_suffix(".fbx"),
+                    out_p.with_suffix(".glb"),
+                    out_p.with_suffix(".obj"),
+                ]
+                filled = None
+                for c in candidates:
+                    if c.exists():
+                        filled = c
+                        break
+                if filled:
+                    self.low_path.delete(0, tk.END)
+                    self.low_path.insert(0, os.path.normpath(str(filled)))
+                    self.update_output_path()
+                    self.log(f"📥 已填入低模路径: {filled}")
+                try:
+                    if filled and filled.parent.exists():
+                        if os.name == 'nt':
+                            os.startfile(filled.parent)
+                except Exception:
+                    pass
+            else:
+                self.log("❌ 自动低模进程异常结束。")
+        except Exception as e:
+            self.log(f"系统错误: {e}")
+        finally:
+            self.is_baking = False
+            self._refresh_action_buttons()
             try:
                 self.main_progress.set_direct(100)
                 self.sub_progress.set_direct(100)
@@ -1606,7 +1877,79 @@ class BakeLauncher:
         if self.is_baking and self._current_tab:
             # 如果正在烘焙，恢复到之前的标签页
             self.file_notebook.select(self._current_tab)
-    
+            return
+        self._refresh_action_buttons()
+
+    def start_auto_low(self):
+        self._current_tab = self.file_notebook.select()
+        if self.file_notebook.index(self._current_tab) != 0:
+            messagebox.showwarning("警告", "自动低模仅支持「单文件」模式。请填写高模文件。")
+            return
+        h = self.high_path.get().strip()
+        if not h or not Path(h).exists():
+            messagebox.showwarning("警告", "请先选择有效的高模文件！")
+            return
+        if not self.blender_exe_path or not Path(self.blender_exe_path).exists():
+            messagebox.showerror("错误", "Blender 路径无效！请先通过浏览按钮指定有效的 blender.exe。")
+            return
+
+        # 默认输出：高模同目录 name_Low.fbx
+        hp = Path(h)
+        out_low = str(hp.with_name(f"{hp.stem}_Low.fbx"))
+        # 若输出框已有路径，用其目录
+        o = self.output_path.get().strip()
+        if o:
+            try:
+                out_low = str(Path(o).with_name(f"{hp.stem}_Low.fbx"))
+            except Exception:
+                pass
+
+        self.is_baking = True
+        self._set_action_buttons_state("disabled")
+        self.log_text.delete(1.0, tk.END)
+        self.main_progress.set_direct(0)
+        self.sub_progress.set_direct(0)
+        self.log(f"▶ 自动低模：{h} → {out_low}")
+        threading.Thread(target=self.run_auto_low_thread, args=(h, out_low), daemon=True).start()
+
+    def start_bake_low(self):
+        self._current_tab = self.file_notebook.select()
+        if self.file_notebook.index(self._current_tab) != 0:
+            messagebox.showwarning("警告", "烘培低模仅支持「单文件」模式。")
+            return
+        h = self.high_path.get().strip()
+        l = self.low_path.get().strip()
+        o = self.output_path.get().strip()
+        if not h or not Path(h).exists():
+            messagebox.showwarning("警告", "请先选择有效的高模文件！")
+            return
+        if not o:
+            # 空则输出到高模同级目录；有低模时优先用低模名，否则用高模名
+            hp = Path(h)
+            if l and Path(l).exists():
+                lp = Path(l)
+                o = str(lp.parent / f"{lp.stem}_baked")
+            else:
+                o = str(hp.parent / f"{hp.stem}_baked")
+            self.output_path.delete(0, tk.END)
+            self.output_path.insert(0, os.path.normpath(o))
+        if not self.blender_exe_path or not Path(self.blender_exe_path).exists():
+            messagebox.showerror("错误", "Blender 路径无效！请先通过浏览按钮指定有效的 blender.exe。")
+            return
+        if not (self.output_glb_var.get() or self.output_fbx_var.get() or self.output_obj_var.get()):
+            messagebox.showwarning("警告", "请至少选择一个输出格式！")
+            return
+
+        self.is_baking = True
+        self._set_action_buttons_state("disabled")
+        self.log_text.delete(1.0, tk.END)
+        self.main_progress.set_direct(0)
+        self.sub_progress.set_direct(0)
+        tip = f"高模={h}" + (f"，低模={l}" if l and Path(l).exists() else "（将从高模复制并 Remesh）")
+        self.log(f"▶ 烘培低模：{tip}")
+        self.log(f"📤 输出: {os.path.normpath(o)}")
+        threading.Thread(target=self.run_bake_thread, args=(h, l, o, "bake_low"), daemon=True).start()
+
     def start_bake(self):
         # 检查当前是单文件还是批处理模式
         self._current_tab = self.file_notebook.select()
@@ -1618,42 +1961,49 @@ class BakeLauncher:
             h, l, o = self.high_path.get(), self.low_path.get(), self.output_path.get()
             if not all([h, l, o]):
                 messagebox.showwarning("警告", "请填写所有路径！")
+                self.is_baking = False
                 return
 
             if not self.blender_exe_path or not Path(self.blender_exe_path).exists():
                 messagebox.showerror("错误", "Blender 路径无效！请先通过浏览按钮指定有效的 blender.exe。")
+                self.is_baking = False
                 return
 
             if not (self.output_glb_var.get() or self.output_fbx_var.get() or self.output_obj_var.get()):
                 messagebox.showwarning("警告", "请至少选择一个输出格式！")
+                self.is_baking = False
                 return
 
-            self.bake_btn.config(state="disabled")
+            self._set_action_buttons_state("disabled")
             self.log_text.delete(1.0, tk.END)
             self.main_progress.set_direct(0)
             self.sub_progress.set_direct(0)
-            threading.Thread(target=self.run_bake_thread, args=(h, l, o), daemon=True).start()
+            threading.Thread(target=self.run_bake_thread, args=(h, l, o, "bake"), daemon=True).start()
         else:  # 批处理模式
             batch_folder = self.batch_folder_var.get()
             if not batch_folder:
                 messagebox.showwarning("警告", "请先选择批处理文件夹！")
+                self.is_baking = False
                 return
             
             # 获取勾选的高低模对
             selected_pairs = [(var, high, low) for var, high, low in self.pair_checkboxes if var.get()]
             if not selected_pairs:
                 messagebox.showwarning("警告", "请至少勾选一个高低模对！")
+                self.is_baking = False
                 return
             
             if not self.blender_exe_path or not Path(self.blender_exe_path).exists():
                 messagebox.showerror("错误", "Blender 路径无效！请先通过浏览按钮指定有效的 blender.exe。")
+                self.is_baking = False
                 return
 
             if not (self.output_glb_var.get() or self.output_fbx_var.get() or self.output_obj_var.get()):
                 messagebox.showwarning("警告", "请至少选择一个输出格式！")
+                self.is_baking = False
                 return
             
-            self.bake_btn.config(state="disabled")
+            self._set_action_buttons_state("disabled")
             self.log_text.delete(1.0, tk.END)
             self.main_progress.set_direct(0)
             self.sub_progress.set_direct(0)
@@ -1709,12 +2059,9 @@ class BakeLauncher:
             except Exception as e:
                 self.log(f"⚠️ 无法打开输出文件夹: {e}")
             
-            # 恢复按钮状态
-            if self.bake_btn.winfo_exists():
-                self.bake_btn.config(state="normal")
-            
-            # 设置烘焙状态为False，允许切换标签页
+            # 设置烘焙状态为False，按路径恢复按钮
             self.is_baking = False
+            self._refresh_action_buttons()
 
     def on_closing(self):
         try:

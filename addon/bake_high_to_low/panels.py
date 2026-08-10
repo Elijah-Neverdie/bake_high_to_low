@@ -15,67 +15,51 @@ class BAKE_PT_main(Panel):
         layout = self.layout
         props = context.scene.bake_htl
 
-        layout.prop(props, "source_mode", expand=True)
-
         box = layout.box()
-        if props.source_mode == "FILE":
-            box.label(text="文件路径", icon="FILE_FOLDER")
-            row = box.row(align=True)
-            row.prop(props, "high_path", text="高模")
-            row.operator("bake_htl.browse_high", text="", icon="FILEBROWSER")
+        box.label(text="模型拾取", icon="MESH_DATA")
+        box.label(text="提示：同时选中两个网格可自动判定高低模", icon="INFO")
+        box.prop(props, "high_object", text="高模")
+        box.prop(props, "low_object", text="低模")
 
-            row = box.row(align=True)
-            row.prop(props, "low_path", text="低模")
-            row.operator("bake_htl.browse_low", text="", icon="FILEBROWSER")
+        # 显示当前选中面数提示
+        meshes = [o for o in context.selected_objects if o and o.type == "MESH"]
+        n_mesh = len(meshes)
+        if n_mesh == 2:
+            a, b = meshes[0], meshes[1]
+            fa, fb = len(a.data.polygons), len(b.data.polygons)
+            tip = box.column(align=True)
+            tip.label(text=f"已选 2 个：{a.name}({fa}面) / {b.name}({fb}面)")
+            hi = a.name if fa >= fb else b.name
+            lo = b.name if fa >= fb else a.name
+            tip.label(text=f"将判定 高={hi}  低={lo}")
+        elif n_mesh == 1:
+            m = meshes[0]
+            box.label(text=f"已选 1 个：{m.name}（{len(m.data.polygons)}面）→ 可用自动/烘培低模")
 
-            row = box.row(align=True)
-            row.prop(props, "output_path", text="输出")
-            row.operator("bake_htl.browse_output", text="", icon="FILE_TICK")
-        else:
-            box.label(text="场景物体", icon="MESH_DATA")
-            row = box.row(align=True)
-            row.prop(props, "high_object", text="高模")
-            row.operator("bake_htl.set_high_from_selection", text="", icon="EYEDROPPER")
+        # 单选：自动低模 / 烘培低模；双选：烘培材质
+        can_low_ops = (not props.is_baking) and n_mesh == 1
+        can_bake_mat = (not props.is_baking) and n_mesh == 2
 
-            row = box.row(align=True)
-            row.prop(props, "low_object", text="低模")
-            row.operator("bake_htl.set_low_from_selection", text="", icon="EYEDROPPER")
+        auto_box = layout.box()
+        auto_box.label(text="自动低模", icon="MOD_REMESH")
+        auto_box.prop(props, "remesh_level")
+        auto_box.prop(props, "merge_angle")
+        col = auto_box.column(align=True)
+        col.enabled = can_low_ops
+        col.operator("bake_htl.auto_low", icon="MOD_DECIM")
+        col.separator()
+        col.scale_y = 1.3
+        col.operator("bake_htl.bake_low", icon="RENDER_STILL")
 
-            row = box.row(align=True)
-            row.prop(props, "scene_output_path", text="输出")
-            row.operator("bake_htl.browse_output", text="", icon="FILE_TICK")
-
-        # 输出格式
-        fmt = layout.box()
-        fmt.label(text="输出格式")
-        row = fmt.row(align=True)
-        row.prop(props, "export_glb", toggle=True)
-        row.prop(props, "export_fbx", toggle=True)
-        row.prop(props, "export_obj", toggle=True)
-
-        keep = layout.box()
-        keep.label(text="贴图保留")
-        keep.prop(props, "save_temp_images")
-        col = keep.column()
-        col.enabled = props.save_temp_images
-        col.prop(props, "save_composite")
-        col.prop(props, "save_separate")
-
-        # 运行
         col = layout.column(align=True)
-        col.enabled = not props.is_baking
-        col.scale_y = 1.4
-        col.operator("bake_htl.run", icon="RENDER_STILL")
+        col.enabled = can_bake_mat
+        col.scale_y = 1.2
+        col.operator("bake_htl.run", icon="TEXTURE")
 
-        # 进度
-        prog = layout.box()
-        prog.label(text="进度")
-        row = prog.row()
-        row.prop(props, "progress", text="", slider=True)
-        if props.progress_text:
-            prog.label(text=props.progress_text)
         if props.is_baking:
-            prog.label(text="烘焙进行中…", icon="TIME")
+            layout.label(text="烘焙进行中…（见鼠标旁进度）", icon="TIME")
+        elif props.progress_text:
+            layout.label(text=props.progress_text)
 
 
 class BAKE_PT_settings(Panel):
@@ -96,7 +80,11 @@ class BAKE_PT_settings(Panel):
         row = box.row(align=True)
         row.prop(props, "resolution", text="分辨率")
         row.operator("bake_htl.apply_global_resolution", text="全局应用")
-        box.prop(props, "cage_extrusion")
+        box.prop(props, "align_objects")
+        box.prop(props, "auto_cage")
+        row = box.row()
+        row.enabled = not props.auto_cage
+        row.prop(props, "cage_extrusion")
         box.prop(props, "use_adaptive_sampling")
         row = box.row()
         row.enabled = props.use_adaptive_sampling
@@ -118,31 +106,6 @@ class BAKE_PT_settings(Panel):
             row.prop(props, suf_attr, text="")
 
 
-class BAKE_PT_batch(Panel):
-    bl_label = "批处理"
-    bl_idname = "BAKE_PT_htl_batch"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Tool"
-    bl_parent_id = "BAKE_PT_htl_main"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    def draw(self, context):
-        layout = self.layout
-        props = context.scene.bake_htl
-
-        row = layout.row(align=True)
-        row.prop(props, "batch_folder", text="")
-        row.operator("bake_htl.browse_batch_folder", text="", icon="FILE_FOLDER")
-
-        layout.prop(props, "high_keywords")
-        layout.prop(props, "low_keywords")
-
-        col = layout.column()
-        col.enabled = not props.is_baking
-        col.operator("bake_htl.batch_run", icon="SEQ_SPLITVIEW")
-
-
 class BAKE_PT_log(Panel):
     bl_label = "日志"
     bl_idname = "BAKE_PT_htl_log"
@@ -159,7 +122,6 @@ class BAKE_PT_log(Panel):
         row = layout.row()
         row.operator("bake_htl.clear_log", icon="TRASH")
 
-        # StringProperty 在面板中用多行显示有限；分段展示末尾日志
         text = props.log_text or "（暂无日志）"
         box = layout.box()
         lines = text.splitlines()[-40:]
@@ -171,7 +133,6 @@ class BAKE_PT_log(Panel):
 CLASSES = (
     BAKE_PT_main,
     BAKE_PT_settings,
-    BAKE_PT_batch,
     BAKE_PT_log,
 )
 
@@ -183,4 +144,7 @@ def register():
 
 def unregister():
     for cls in reversed(CLASSES):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

@@ -26,65 +26,42 @@ _RES_ITEMS = (
 _MAP_RES_ITEMS = (("0", "继承全局", ""),) + _RES_ITEMS
 
 
-def _update_save_temp(self, context):
-    if not self.save_temp_images:
-        self.save_composite = False
-        self.save_separate = False
-
-
 class BakeHighToLowProperties(PropertyGroup):
-    # ---- 模式 ----
-    source_mode: EnumProperty(
-        name="输入模式",
-        description="选择高/低模来源",
-        items=(
-            ("FILE", "文件路径", "从磁盘文件导入高低模"),
-            ("SCENE", "场景物体", "使用当前场景中的网格物体"),
-        ),
-        default="SCENE",
-    )
-
-    # ---- 文件路径模式 ----
-    high_path: StringProperty(
-        name="高模路径",
-        description="高模模型文件路径",
-        default="",
-        subtype="FILE_PATH",
-    )
-    low_path: StringProperty(
-        name="低模路径",
-        description="低模模型文件路径",
-        default="",
-        subtype="FILE_PATH",
-    )
-    output_path: StringProperty(
-        name="输出路径",
-        description="输出文件基路径（不含扩展名）",
-        default="",
-        subtype="FILE_PATH",
-    )
-
-    # ---- 场景物体模式 ----
     high_object: PointerProperty(
         name="高模物体",
-        description="场景中的高模网格",
+        description="场景中的高模网格（也可双选网格后自动按面数判定）",
         type=bpy.types.Object,
         poll=lambda self, obj: obj.type == "MESH",
     )
     low_object: PointerProperty(
         name="低模物体",
-        description="场景中的低模网格",
+        description="场景中的低模网格（也可双选网格后自动按面数判定）",
         type=bpy.types.Object,
         poll=lambda self, obj: obj.type == "MESH",
     )
-    scene_output_path: StringProperty(
-        name="输出路径",
-        description="场景物体模式的输出基路径（不含扩展名）",
-        default="",
-        subtype="FILE_PATH",
+
+    remesh_level: IntProperty(
+        name="细分级别",
+        description=(
+            "Remesh（Sharp）八叉树深度 octree_depth。"
+            "越大网格越细、面数越多；建筑硬边常用 6~9，默认 7"
+        ),
+        default=7,
+        min=4,
+        max=10,
+    )
+    merge_angle: FloatProperty(
+        name="合并角度",
+        description=(
+            "Decimate 平面溶解 angle_limit（度）。"
+            "越大合并越多、面数越少；过大易跨硬边成大面导致烘焙碎裂。默认 30，建议 10~30"
+        ),
+        default=30.0,
+        min=2.0,
+        max=45.0,
+        precision=1,
     )
 
-    # ---- 全局烘焙设置 ----
     resolution: EnumProperty(
         name="全局分辨率",
         description="烘焙贴图全局分辨率",
@@ -93,12 +70,22 @@ class BakeHighToLowProperties(PropertyGroup):
     )
     cage_extrusion: FloatProperty(
         name="笼外扩",
-        description="烘焙笼外扩距离（米）",
-        default=0.1,
+        description="烘焙笼外扩距离（米）。关闭「自动笼外扩」时生效。过大易打穿薄壁导致碎裂；过小且未对齐会导致发黑",
+        default=0.005,
         min=0.0,
         max=10.0,
-        soft_max=1.0,
+        soft_max=0.2,
         precision=4,
+    )
+    align_objects: BoolProperty(
+        name="烘焙前对齐高低模",
+        description="Selected-to-Active 需要高低模世界空间重合。并排摆放对比时请开启；烘焙后会恢复高模原变换",
+        default=True,
+    )
+    auto_cage: BoolProperty(
+        name="自动笼外扩",
+        description="按包围盒估算笼外扩（约 max边×1%，并限制不超过 min边×25%），避免打穿薄壁",
+        default=True,
     )
     use_adaptive_sampling: BoolProperty(
         name="自适应采样",
@@ -115,7 +102,6 @@ class BakeHighToLowProperties(PropertyGroup):
         precision=4,
     )
 
-    # ---- 各贴图分辨率 / 后缀 ----
     color_resolution: EnumProperty(
         name="基础色分辨率", items=_MAP_RES_ITEMS, default="0"
     )
@@ -141,57 +127,7 @@ class BakeHighToLowProperties(PropertyGroup):
     )
     ao_suffix: StringProperty(name="AO 后缀", default="ao")
 
-    # ---- 输出格式 ----
-    export_glb: BoolProperty(name="GLB", default=True)
-    export_fbx: BoolProperty(name="FBX", default=False)
-    export_obj: BoolProperty(name="OBJ", default=False)
-
-    # ---- 贴图保留 ----
-    save_temp_images: BoolProperty(
-        name="保留烘焙贴图",
-        description="保留烘焙过程中生成的贴图文件",
-        default=True,
-        update=_update_save_temp,
-    )
-    save_composite: BoolProperty(
-        name="保留混合贴图",
-        description="保留 ORM（AO/Roughness/Metallic）混合贴图",
-        default=True,
-    )
-    save_separate: BoolProperty(
-        name="保留拆分贴图",
-        description="单独保存各通道贴图",
-        default=False,
-    )
-
-    # ---- 批处理（可选）----
-    batch_folder: StringProperty(
-        name="批处理文件夹",
-        description="包含高低模配对文件的文件夹",
-        default="",
-        subtype="DIR_PATH",
-    )
-    high_keywords: StringProperty(
-        name="高模关键字",
-        description="用于识别高模文件名的关键字（逗号分隔）",
-        default="h,high,hi",
-    )
-    low_keywords: StringProperty(
-        name="低模关键字",
-        description="用于识别低模文件名的关键字（逗号分隔）",
-        default="l,low,lo",
-    )
-
-    # ---- 进度 / 日志 ----
     is_baking: BoolProperty(name="正在烘焙", default=False)
-    progress: FloatProperty(
-        name="进度",
-        description="烘焙进度百分比",
-        default=0.0,
-        min=0.0,
-        max=100.0,
-        subtype="PERCENTAGE",
-    )
     progress_text: StringProperty(name="进度文本", default="")
     log_text: StringProperty(
         name="日志",
@@ -225,11 +161,6 @@ def build_config(props) -> configparser.ConfigParser:
     config["map_金属度"] = _map_section(props.metal_resolution, props.metal_suffix)
     config["map_粗糙度"] = _map_section(props.rough_resolution, props.rough_suffix)
     config["map_AO"] = _map_section(props.ao_resolution, props.ao_suffix)
-
-    config["batch_process"] = {
-        "high_keywords": props.high_keywords,
-        "low_keywords": props.low_keywords,
-    }
     return config
 
 
@@ -254,6 +185,12 @@ def register():
 
 def unregister():
     if hasattr(bpy.types.Scene, "bake_htl"):
-        del bpy.types.Scene.bake_htl
+        try:
+            del bpy.types.Scene.bake_htl
+        except Exception:
+            pass
     for cls in reversed(CLASSES):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

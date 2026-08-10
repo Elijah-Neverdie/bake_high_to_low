@@ -1,29 +1,15 @@
 # -*- coding: utf-8 -*-
 # 作者：晦冥
-import os
 import traceback
-from pathlib import Path
 
 import bpy
-from bpy.props import StringProperty
+from bpy.props import EnumProperty, FloatProperty
 from bpy.types import Operator
-from bpy_extras.io_utils import ExportHelper, ImportHelper
 
+from . import auto_low
 from . import bake_core
+from . import mesh_prep
 from .properties import apply_global_resolution, build_config
-
-
-_MESH_EXTS = {
-    "*.glb",
-    "*.gltf",
-    "*.fbx",
-    "*.obj",
-    "*.blend",
-    "*.dae",
-    "*.abc",
-    "*.ply",
-    "*.stl",
-}
 
 
 def _props(context):
@@ -39,98 +25,59 @@ def _append_log(props, msg: str, max_chars: int = 12000):
     props.log_text = text
 
 
-class BAKE_OT_browse_high(Operator, ImportHelper):
-    bl_idname = "bake_htl.browse_high"
-    bl_label = "选择高模文件"
-    bl_description = "浏览选择高模模型文件"
+class _WmProgress:
+    """用 WindowManager 鼠标旁进度条显示烘焙进度。"""
 
-    filter_glob: StringProperty(default=";".join(sorted(_MESH_EXTS)), options={"HIDDEN"})
+    def __init__(self, wm, min_val=0, max_val=100):
+        self.wm = wm
+        self.min_val = int(min_val)
+        self.max_val = int(max_val)
+        self._active = False
 
-    def execute(self, context):
-        _props(context).high_path = self.filepath
-        return {"FINISHED"}
+    def begin(self):
+        try:
+            self.wm.progress_begin(self.min_val, self.max_val)
+            self._active = True
+        except Exception:
+            self._active = False
 
+    def update(self, val):
+        if not self._active:
+            return
+        try:
+            v = int(max(self.min_val, min(self.max_val, float(val))))
+            self.wm.progress_update(v)
+        except Exception:
+            pass
 
-class BAKE_OT_browse_low(Operator, ImportHelper):
-    bl_idname = "bake_htl.browse_low"
-    bl_label = "选择低模文件"
-    bl_description = "浏览选择低模模型文件"
-
-    filter_glob: StringProperty(default=";".join(sorted(_MESH_EXTS)), options={"HIDDEN"})
-
-    def execute(self, context):
-        _props(context).low_path = self.filepath
-        return {"FINISHED"}
-
-
-class BAKE_OT_browse_output(Operator, ExportHelper):
-    bl_idname = "bake_htl.browse_output"
-    bl_label = "选择输出路径"
-    bl_description = "选择输出文件基路径（可不含扩展名）"
-    filename_ext = ""
-
-    filter_glob: StringProperty(default="*.*", options={"HIDDEN"})
-
-    def execute(self, context):
-        props = _props(context)
-        path = self.filepath
-        # 去掉用户可能带上的扩展名，作为 out_base
-        stem = Path(path)
-        if stem.suffix.lower() in {".glb", ".gltf", ".fbx", ".obj"}:
-            path = str(stem.with_suffix(""))
-        if props.source_mode == "SCENE":
-            props.scene_output_path = path
-        else:
-            props.output_path = path
-        return {"FINISHED"}
+    def end(self):
+        if not self._active:
+            return
+        try:
+            self.wm.progress_end()
+        except Exception:
+            pass
+        self._active = False
 
 
-class BAKE_OT_browse_batch_folder(Operator):
-    bl_idname = "bake_htl.browse_batch_folder"
-    bl_label = "选择批处理文件夹"
-    bl_description = "选择包含高低模配对的文件夹"
-
-    directory: StringProperty(subtype="DIR_PATH")
-
-    def invoke(self, context, event):
-        context.window_manager.fileselect_add(self)
-        return {"RUNNING_MODAL"}
-
-    def execute(self, context):
-        _props(context).batch_folder = self.directory
-        return {"FINISHED"}
+def _resolve_high_low(context, props, log=None, allow_panel=True):
+    """双选优先自动判定；否则用面板指针。"""
+    high, low, autoed = auto_low.assign_high_low_from_selection(context, props, log=log)
+    if high and low:
+        return high, low, autoed
+    if allow_panel and props.high_object and props.low_object:
+        return props.high_object, props.low_object, False
+    return None, None, False
 
 
-class BAKE_OT_set_high_from_selection(Operator):
-    bl_idname = "bake_htl.set_high_from_selection"
-    bl_label = "选中设为高模"
-    bl_description = "将当前活动网格物体设为高模"
-    bl_options = {"REGISTER", "UNDO"}
-
-    def execute(self, context):
-        obj = context.active_object
-        if not obj or obj.type != "MESH":
-            self.report({"ERROR"}, "请先选中一个网格物体作为高模")
-            return {"CANCELLED"}
-        _props(context).high_object = obj
-        self.report({"INFO"}, f"高模: {obj.name}")
-        return {"FINISHED"}
-
-
-class BAKE_OT_set_low_from_selection(Operator):
-    bl_idname = "bake_htl.set_low_from_selection"
-    bl_label = "选中设为低模"
-    bl_description = "将当前活动网格物体设为低模"
-    bl_options = {"REGISTER", "UNDO"}
-
-    def execute(self, context):
-        obj = context.active_object
-        if not obj or obj.type != "MESH":
-            self.report({"ERROR"}, "请先选中一个网格物体作为低模")
-            return {"CANCELLED"}
-        _props(context).low_object = obj
-        self.report({"INFO"}, f"低模: {obj.name}")
-        return {"FINISHED"}
+def _validate_pair(high, low):
+    if not high or high.type != "MESH":
+        return "请选择有效的高模网格物体（或同时选中两个网格）"
+    if not low or low.type != "MESH":
+        return "请选择有效的低模网格物体（或同时选中两个网格）"
+    if high == low:
+        return "高模与低模不能是同一物体"
+    return None
 
 
 class BAKE_OT_apply_global_resolution(Operator):
@@ -153,81 +100,69 @@ class BAKE_OT_clear_log(Operator):
     def execute(self, context):
         props = _props(context)
         props.log_text = ""
-        props.progress = 0.0
         props.progress_text = ""
         return {"FINISHED"}
 
 
-def _validate_before_bake(props):
-    if not (props.export_glb or props.export_fbx or props.export_obj):
-        return "请至少勾选一种输出格式（GLB / FBX / OBJ）"
+class BAKE_OT_auto_low(Operator):
+    """为选中网格添加 Remesh(平滑)+Decimate(平面) 修改器。"""
 
-    if props.source_mode == "FILE":
-        if not props.high_path or not os.path.isfile(bpy.path.abspath(props.high_path)):
-            return "请指定有效的高模文件路径"
-        if not props.low_path or not os.path.isfile(bpy.path.abspath(props.low_path)):
-            return "请指定有效的低模文件路径"
-        if not props.output_path:
-            return "请指定输出路径"
-    else:
-        if not props.high_object or props.high_object.type != "MESH":
-            return "请选择有效的高模网格物体"
-        if not props.low_object or props.low_object.type != "MESH":
-            return "请选择有效的低模网格物体"
-        if props.high_object == props.low_object:
-            return "高模与低模不能是同一物体"
-        if not props.scene_output_path:
-            return "请指定输出路径"
-    return None
+    bl_idname = "bake_htl.auto_low"
+    bl_label = "自动低模"
+    bl_description = "选中 1 个网格时可用：添加 Remesh（Sharp）与 Decimate（平面）修改器"
+    bl_options = {"REGISTER", "UNDO"}
 
+    @classmethod
+    def poll(cls, context):
+        props = getattr(context.scene, "bake_htl", None)
+        if props is not None and props.is_baking:
+            return False
+        meshes = [o for o in context.selected_objects if o and o.type == "MESH"]
+        return len(meshes) == 1
 
-def _resolve_bake_args(props):
-    config = build_config(props)
-    options = {
-        "clear_scene": False,
-        "save_temp_image": bool(props.save_temp_images),
-        "save_composite_image": bool(props.save_composite),
-        "save_separate_image": bool(props.save_separate),
-        "export_glb": bool(props.export_glb),
-        "export_fbx": bool(props.export_fbx),
-        "export_obj": bool(props.export_obj),
-    }
+    def execute(self, context):
+        props = _props(context)
+        targets = auto_low.selected_mesh_objects(context)
+        if not targets and context.active_object and context.active_object.type == "MESH":
+            targets = [context.active_object]
+        if len(targets) != 1:
+            self.report({"ERROR"}, "请只选中 1 个网格物体")
+            return {"CANCELLED"}
 
-    if props.source_mode == "FILE":
-        high_path = bpy.path.abspath(props.high_path)
-        low_path = bpy.path.abspath(props.low_path)
-        out_base = bpy.path.abspath(props.output_path)
-        # 去掉扩展名
-        out_p = Path(out_base)
-        if out_p.suffix.lower() in {".glb", ".gltf", ".fbx", ".obj"}:
-            out_base = str(out_p.with_suffix(""))
-        return high_path, low_path, out_base, config, options
+        def log_cb(msg):
+            _append_log(props, msg)
 
-    high_obj = props.high_object
-    low_obj = props.low_object
-    out_base = bpy.path.abspath(props.scene_output_path)
-    out_p = Path(out_base)
-    if out_p.suffix.lower() in {".glb", ".gltf", ".fbx", ".obj"}:
-        out_base = str(out_p.with_suffix(""))
-
-    options["high_obj"] = high_obj
-    options["low_obj"] = low_obj
-    # 路径可为物体名占位；真实实现可优先使用 high_obj/low_obj
-    high_path = high_obj.name
-    low_path = low_obj.name
-    return high_path, low_path, out_base, config, options
+        try:
+            for obj in targets:
+                auto_low.add_auto_low_modifiers(
+                    obj,
+                    octree_depth=props.remesh_level,
+                    merge_angle_deg=props.merge_angle,
+                    log=log_cb,
+                )
+            self.report({"INFO"}, f"已为 {len(targets)} 个物体添加自动低模修改器")
+            return {"FINISHED"}
+        except Exception as e:
+            _append_log(props, f"✖ 自动低模失败: {e}\n{traceback.format_exc()}")
+            self.report({"ERROR"}, f"自动低模失败: {e}")
+            return {"CANCELLED"}
 
 
-class BAKE_OT_run(Operator):
-    """模态定时器：首帧执行烘焙，避免界面完全无反馈。"""
+class BAKE_OT_bake_low(Operator):
+    """选中 1 个高模：复制并 Remesh 生成低模后烘焙。"""
 
-    bl_idname = "bake_htl.run"
-    bl_label = "开始烘焙"
-    bl_description = "运行高低模烘焙"
+    bl_idname = "bake_htl.bake_low"
+    bl_label = "烘培低模"
+    bl_description = "选中 1 个高模时可用：复制并 Remesh 生成低模后烘培材质"
     bl_options = {"REGISTER"}
 
-    _timer = None
-    _started = False
+    @classmethod
+    def poll(cls, context):
+        props = getattr(context.scene, "bake_htl", None)
+        if props is not None and props.is_baking:
+            return False
+        meshes = [o for o in context.selected_objects if o and o.type == "MESH"]
+        return len(meshes) == 1
 
     def invoke(self, context, event):
         props = _props(context)
@@ -235,27 +170,235 @@ class BAKE_OT_run(Operator):
             self.report({"WARNING"}, "烘焙正在进行中")
             return {"CANCELLED"}
 
-        err = _validate_before_bake(props)
+        props.log_text = ""
+        _append_log(props, "▶ 烘培低模…")
+
+        def log_cb(msg):
+            _append_log(props, msg)
+
+        meshes = auto_low.selected_mesh_objects(context)
+        if len(meshes) != 1:
+            self.report({"ERROR"}, "请只选中 1 个高模网格")
+            return {"CANCELLED"}
+
+        try:
+            high = meshes[0]
+            props.high_object = high
+            low = auto_low.duplicate_as_low(high, log=log_cb)
+            props.low_object = low
+            auto_low.add_auto_low_modifiers(
+                low,
+                octree_depth=props.remesh_level,
+                merge_angle_deg=props.merge_angle,
+                log=log_cb,
+            )
+            high.select_set(True)
+            low.select_set(True)
+            context.view_layer.objects.active = low
+        except Exception as e:
+            _append_log(props, f"✖ 烘培低模准备失败: {e}\n{traceback.format_exc()}")
+            self.report({"ERROR"}, f"烘培低模准备失败: {e}")
+            return {"CANCELLED"}
+
+        # 转入与「烘培材质」相同的预处理/确认流程
+        return bpy.ops.bake_htl.run("INVOKE_DEFAULT")
+
+    def execute(self, context):
+        return self.invoke(context, None)
+
+
+def _start_bake_modal(op, context):
+    """进入烘焙模态。"""
+    props = _props(context)
+    props.is_baking = True
+    props.progress_text = "准备中…"
+    if not (props.log_text or "").strip():
+        props.log_text = ""
+        _append_log(props, "▶ 烘培材质…")
+    op._started = False
+    op._wm_progress = _WmProgress(context.window_manager, 0, 100)
+    op._wm_progress.begin()
+    op._wm_progress.update(0)
+    wm = context.window_manager
+    op._timer = wm.event_timer_add(0.1, window=context.window)
+    wm.modal_handler_add(op)
+    context.window.cursor_set("WAIT")
+    return {"RUNNING_MODAL"}
+
+
+class BAKE_OT_uv_overlap_confirm(Operator):
+    """UV 重叠警告：选择继续烘焙或重新展 UV 后再烘焙。"""
+
+    bl_idname = "bake_htl.uv_overlap_confirm"
+    bl_label = "UV 重叠警告"
+    bl_description = "低模 UV 存在重叠，请选择处理方式"
+    bl_options = {"REGISTER"}
+
+    overlap_rate: FloatProperty(name="重叠率", default=0.0, min=0.0, max=100.0)
+    action: EnumProperty(
+        name="处理方式",
+        description="UV 重叠时的处理",
+        items=(
+            ("CONTINUE", "继续烘焙", "保留当前 UV，直接烘焙（重叠区域可能发花）"),
+            ("REUNWRAP", "重新展 UV 后烘焙", "自动 Smart Project 展开不重叠 UV，再烘焙"),
+            ("CANCEL", "取消", "取消本次烘焙"),
+        ),
+        default="REUNWRAP",
+    )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text=f"当前 UV 重叠率：{self.overlap_rate:.2f}%", icon="ERROR")
+        layout.label(text="重叠会导致烘焙结果冲突、发花或发黑。")
+        layout.separator()
+        layout.label(text="请选择：")
+        layout.prop(self, "action", expand=True)
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=420)
+
+    def execute(self, context):
+        props = _props(context)
+        low_obj = props.low_object
+        if self.action == "CANCEL":
+            _append_log(props, "✖ 用户取消：UV 重叠未处理")
+            props.progress_text = "已取消"
+            self.report({"WARNING"}, "已取消烘焙")
+            return {"CANCELLED"}
+
+        def log_cb(msg):
+            _append_log(props, msg)
+
+        try:
+            if self.action == "REUNWRAP":
+                info = mesh_prep.prepare_low_mesh(
+                    low_obj, force_reunwrap=True, log=log_cb
+                )
+                _append_log(
+                    props,
+                    f"🧭 重展后重叠率约 {info['overlap_rate'] * 100:.2f}%",
+                )
+            else:
+                _append_log(
+                    props,
+                    f"⚠️ 用户选择在重叠率 {self.overlap_rate:.2f}% 下继续烘焙",
+                )
+        except Exception as e:
+            tb = traceback.format_exc()
+            _append_log(props, f"✖ UV 处理失败: {e}\n{tb}")
+            self.report({"ERROR"}, f"UV 处理失败: {e}")
+            return {"CANCELLED"}
+
+        def _deferred():
+            try:
+                bpy.ops.bake_htl.run_exec("INVOKE_DEFAULT")
+            except Exception as e:
+                _append_log(props, f"✖ 启动烘焙失败: {e}")
+            return None
+
+        bpy.app.timers.register(_deferred, first_interval=0.05)
+        return {"FINISHED"}
+
+
+class BAKE_OT_run(Operator):
+    """检查低模（修改器/UV）后启动烘焙；若 UV 重叠则先弹确认框。"""
+
+    bl_idname = "bake_htl.run"
+    bl_label = "烘培材质"
+    bl_description = "选中高模+低模两个网格时可用：烘焙贴图并应用到低模材质"
+    bl_options = {"REGISTER"}
+
+    @classmethod
+    def poll(cls, context):
+        props = getattr(context.scene, "bake_htl", None)
+        if props is not None and props.is_baking:
+            return False
+        # 烘培低模流程中会临时双选高低模再转入本算子，故双选可用；
+        # 单选时禁用（请用「烘培低模」）
+        meshes = [o for o in context.selected_objects if o and o.type == "MESH"]
+        return len(meshes) == 2
+
+    def invoke(self, context, event):
+        props = _props(context)
+        if props.is_baking:
+            self.report({"WARNING"}, "烘焙正在进行中")
+            return {"CANCELLED"}
+
+        def log_cb(msg):
+            _append_log(props, msg)
+
+        # 若日志不是由「烘培低模」刚写入，则清一次
+        if not (props.log_text or "").startswith("▶ 烘培低模"):
+            props.log_text = ""
+            _append_log(props, "▶ 烘培材质…")
+
+        high, low, autoed = _resolve_high_low(context, props, log=log_cb)
+        err = _validate_pair(high, low)
         if err:
             self.report({"ERROR"}, err)
             return {"CANCELLED"}
+        props.high_object = high
+        props.low_object = low
+        if autoed:
+            self.report(
+                {"INFO"},
+                f"自动判定 高模={high.name} / 低模={low.name}",
+            )
 
-        props.is_baking = True
-        props.progress = 0.0
-        props.progress_text = "准备中…"
-        props.log_text = ""
-        _append_log(props, "▶ 开始烘焙…")
-        self._started = False
+        props.progress_text = "检查低模…"
 
-        wm = context.window_manager
-        self._timer = wm.event_timer_add(0.1, window=context.window)
-        wm.modal_handler_add(self)
-        context.window.cursor_set("WAIT")
-        return {"RUNNING_MODAL"}
+        try:
+            prep = mesh_prep.prepare_low_mesh(
+                props.low_object, force_reunwrap=False, log=log_cb
+            )
+        except Exception as e:
+            tb = traceback.format_exc()
+            _append_log(props, f"✖ 低模预处理失败: {e}\n{tb}")
+            props.progress_text = "失败"
+            self.report({"ERROR"}, f"低模预处理失败: {e}")
+            return {"CANCELLED"}
+
+        if prep.get("needs_user_confirm"):
+            rate_pct = float(prep["overlap_rate"]) * 100.0
+            _append_log(props, f"⚠️ UV 重叠率 {rate_pct:.2f}% > 0，等待用户确认…")
+            props.progress_text = "等待确认 UV"
+            return bpy.ops.bake_htl.uv_overlap_confirm(
+                "INVOKE_DEFAULT", overlap_rate=rate_pct
+            )
+
+        return bpy.ops.bake_htl.run_exec("INVOKE_DEFAULT")
+
+    def execute(self, context):
+        return self.invoke(context, None)
+
+
+class BAKE_OT_run_exec(Operator):
+    """模态定时器：首帧执行烘焙；进度走鼠标旁 WM progress。"""
+
+    bl_idname = "bake_htl.run_exec"
+    bl_label = "执行烘焙"
+    bl_description = "执行高低模烘焙"
+    bl_options = {"REGISTER", "INTERNAL"}
+
+    _timer = None
+    _started = False
+    _wm_progress = None
+
+    def invoke(self, context, event):
+        props = _props(context)
+        if props.is_baking:
+            self.report({"WARNING"}, "烘焙正在进行中")
+            return {"CANCELLED"}
+        high, low, _ = _resolve_high_low(context, props)
+        err = _validate_pair(high, low)
+        if err:
+            self.report({"ERROR"}, err)
+            return {"CANCELLED"}
+        props.high_object = high
+        props.low_object = low
+        return _start_bake_modal(self, context)
 
     def modal(self, context, event):
-        props = _props(context)
-
         if event.type == "ESC":
             self._finish(context, cancelled=True)
             self.report({"WARNING"}, "已取消（若烘焙已开始可能仍在收尾）")
@@ -271,6 +414,7 @@ class BAKE_OT_run(Operator):
 
     def _do_bake(self, context):
         props = _props(context)
+        prog = self._wm_progress
 
         def log_cb(msg):
             _append_log(props, msg)
@@ -280,27 +424,48 @@ class BAKE_OT_run(Operator):
                 pass
 
         def progress_cb(val, text=""):
-            try:
-                props.progress = float(val)
-            except Exception:
-                pass
             if text:
                 props.progress_text = str(text)
+            if prog is not None:
+                prog.update(val)
 
         try:
-            high_path, low_path, out_base, config, options = _resolve_bake_args(props)
-            options["log_callback"] = log_cb
-            options["progress_callback"] = progress_cb
+            high_obj = props.high_object
+            low_obj = props.low_object
+            config = build_config(props)
 
-            log_cb(f"模式: {'文件' if props.source_mode == 'FILE' else '场景物体'}")
-            log_cb(f"输出: {out_base}")
+            log_cb(f"高模: {high_obj.name}")
+            log_cb(f"低模: {low_obj.name}")
             props.progress_text = "烘焙中…"
+            if prog is not None:
+                prog.update(1)
 
-            bake_core.run_bake(high_path, low_path, out_base, config, **options)
+            bake_core.run_bake(
+                high_obj.name,
+                low_obj.name,
+                None,
+                config,
+                clear_scene=False,
+                high_obj=high_obj,
+                low_obj=low_obj,
+                align=bool(props.align_objects),
+                restore_high_transform=True,
+                auto_cage=bool(props.auto_cage),
+                export_glb=False,
+                export_fbx=False,
+                export_obj=False,
+                save_temp_image=False,
+                save_composite_image=False,
+                save_separate_image=False,
+                pack_images=True,
+                log_callback=log_cb,
+                progress_callback=progress_cb,
+            )
 
-            props.progress = 100.0
+            if prog is not None:
+                prog.update(100)
             props.progress_text = "完成"
-            log_cb("✔ 烘焙完成")
+            log_cb("✔ 烘焙完成，材质已应用到低模")
             self.report({"INFO"}, "烘焙完成")
         except NotImplementedError as e:
             msg = str(e) or "bake_core.run_bake 尚未实现"
@@ -316,162 +481,11 @@ class BAKE_OT_run(Operator):
     def _finish(self, context, cancelled=False):
         props = _props(context)
         props.is_baking = False
-        if cancelled and props.progress_text == "准备中…":
+        if cancelled and props.progress_text in ("准备中…", "检查低模…", "等待确认 UV"):
             props.progress_text = "已取消"
-        wm = context.window_manager
-        if self._timer is not None:
-            wm.event_timer_remove(self._timer)
-            self._timer = None
-        try:
-            context.window.cursor_set("DEFAULT")
-        except Exception:
-            pass
-
-
-class BAKE_OT_batch_run(Operator):
-    """简化批处理：按关键字在文件夹内配对并依次烘焙。"""
-
-    bl_idname = "bake_htl.batch_run"
-    bl_label = "批量烘焙"
-    bl_description = "在批处理文件夹中按关键字配对高低模并依次烘焙"
-    bl_options = {"REGISTER"}
-
-    _timer = None
-    _started = False
-
-    def invoke(self, context, event):
-        props = _props(context)
-        if props.is_baking:
-            self.report({"WARNING"}, "烘焙正在进行中")
-            return {"CANCELLED"}
-
-        folder = bpy.path.abspath(props.batch_folder) if props.batch_folder else ""
-        if not folder or not os.path.isdir(folder):
-            self.report({"ERROR"}, "请指定有效的批处理文件夹")
-            return {"CANCELLED"}
-        if not (props.export_glb or props.export_fbx or props.export_obj):
-            self.report({"ERROR"}, "请至少勾选一种输出格式")
-            return {"CANCELLED"}
-
-        props.is_baking = True
-        props.progress = 0.0
-        props.progress_text = "批处理准备中…"
-        props.log_text = ""
-        _append_log(props, "▶ 开始批量烘焙…")
-        self._started = False
-
-        wm = context.window_manager
-        self._timer = wm.event_timer_add(0.1, window=context.window)
-        wm.modal_handler_add(self)
-        context.window.cursor_set("WAIT")
-        return {"RUNNING_MODAL"}
-
-    def modal(self, context, event):
-        if event.type == "ESC":
-            self._finish(context)
-            self.report({"WARNING"}, "批处理已取消")
-            return {"CANCELLED"}
-        if event.type == "TIMER" and not self._started:
-            self._started = True
-            self._do_batch(context)
-            self._finish(context)
-            return {"FINISHED"}
-        return {"PASS_THROUGH"}
-
-    def _do_batch(self, context):
-        props = _props(context)
-        folder = Path(bpy.path.abspath(props.batch_folder))
-        high_kw = [k.strip().lower() for k in props.high_keywords.split(",") if k.strip()]
-        low_kw = [k.strip().lower() for k in props.low_keywords.split(",") if k.strip()]
-        mesh_exts = {".glb", ".gltf", ".fbx", ".obj", ".dae", ".abc", ".ply", ".stl"}
-
-        files = [f for f in folder.iterdir() if f.is_file() and f.suffix.lower() in mesh_exts]
-
-        def has_kw(name: str, kws):
-            n = name.lower()
-            return any(k in n for k in kws)
-
-        highs = [f for f in files if has_kw(f.stem, high_kw)]
-        lows = [f for f in files if has_kw(f.stem, low_kw)]
-
-        def strip_kw(stem: str, kws):
-            s = stem.lower()
-            for k in sorted(kws, key=len, reverse=True):
-                s = s.replace(k, "")
-            return s.strip("_- .")
-
-        pairs = []
-        used_low = set()
-        for h in highs:
-            base = strip_kw(h.stem, high_kw)
-            match = None
-            for low in lows:
-                if id(low) in used_low:
-                    continue
-                if strip_kw(low.stem, low_kw) == base or base in low.stem.lower():
-                    match = low
-                    break
-            if match:
-                used_low.add(id(match))
-                pairs.append((h, match))
-
-        if not pairs:
-            _append_log(props, "✖ 未找到可配对的高低模文件")
-            props.progress_text = "无配对"
-            self.report({"ERROR"}, "未找到可配对的高低模文件")
-            return
-
-        out_dir = folder / "baked_output"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        config = build_config(props)
-
-        def log_cb(msg):
-            _append_log(props, msg)
-
-        def progress_cb(val, text=""):
-            props.progress = float(val)
-            if text:
-                props.progress_text = str(text)
-
-        ok = 0
-        for i, (high, low) in enumerate(pairs):
-            base_name = strip_kw(low.stem, low_kw) or low.stem
-            out_base = str(out_dir / f"{base_name}_baked")
-            progress_cb((i / len(pairs)) * 100.0, f"批次 {i + 1}/{len(pairs)}")
-            log_cb(f"── [{i + 1}/{len(pairs)}] {high.name} → {low.name}")
-            try:
-                bake_core.run_bake(
-                    str(high),
-                    str(low),
-                    out_base,
-                    config,
-                    clear_scene=False,
-                    save_temp_image=bool(props.save_temp_images),
-                    save_composite_image=bool(props.save_composite),
-                    save_separate_image=bool(props.save_separate),
-                    export_glb=bool(props.export_glb),
-                    export_fbx=bool(props.export_fbx),
-                    export_obj=bool(props.export_obj),
-                    log_callback=log_cb,
-                    progress_callback=progress_cb,
-                )
-                ok += 1
-            except NotImplementedError as e:
-                log_cb(f"✖ {e}")
-                props.progress_text = "未实现"
-                self.report({"ERROR"}, str(e))
-                return
-            except Exception as e:
-                log_cb(f"✖ 失败: {e}\n{traceback.format_exc()}")
-
-        props.progress = 100.0
-        props.progress_text = f"完成 {ok}/{len(pairs)}"
-        log_cb(f"✔ 批处理结束：成功 {ok}/{len(pairs)}，输出: {out_dir}")
-        self.report({"INFO"}, f"批处理完成 {ok}/{len(pairs)}")
-
-    def _finish(self, context):
-        props = _props(context)
-        props.is_baking = False
+        if self._wm_progress is not None:
+            self._wm_progress.end()
+            self._wm_progress = None
         wm = context.window_manager
         if self._timer is not None:
             wm.event_timer_remove(self._timer)
@@ -483,16 +497,13 @@ class BAKE_OT_batch_run(Operator):
 
 
 CLASSES = (
-    BAKE_OT_browse_high,
-    BAKE_OT_browse_low,
-    BAKE_OT_browse_output,
-    BAKE_OT_browse_batch_folder,
-    BAKE_OT_set_high_from_selection,
-    BAKE_OT_set_low_from_selection,
     BAKE_OT_apply_global_resolution,
     BAKE_OT_clear_log,
+    BAKE_OT_auto_low,
+    BAKE_OT_bake_low,
+    BAKE_OT_uv_overlap_confirm,
     BAKE_OT_run,
-    BAKE_OT_batch_run,
+    BAKE_OT_run_exec,
 )
 
 
@@ -503,4 +514,7 @@ def register():
 
 def unregister():
     for cls in reversed(CLASSES):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass
